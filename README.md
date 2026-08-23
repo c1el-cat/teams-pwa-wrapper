@@ -19,6 +19,11 @@ Microsoft Teams (v2) Web PWA を Linux 上で快適に利用するための、�
 * **通知クリック時のシームレスな連携**
   分離通知ウィンドウをクリックすると、自動的に通知元の Teams ウィンドウが前面化（最小化時は復元）され、該当のメッセージ・チャットへ直接フォーカスします。
 
+* **クイック返信の実装**
+  通知からのクイック返信が可能です。
+  <img width="481" height="247" alt="image" src="https://github.com/user-attachments/assets/c9024288-0e72-48ba-9c1f-52acb6e26c79" />
+
+
 ### 2. Linux デスクトップ環境への最適化
 * **User-Agent の最適化**
   Microsoft Edge 相当の User-Agent を設定することで、Teams Web 側の「非対応ブラウザ警告」を回避します。
