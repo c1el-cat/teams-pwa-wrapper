@@ -1,6 +1,21 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 /*
+ * ===== フォーカス/可視性の偽装について =====
+ *
+ * Teams Webは document.hasFocus() / document.visibilityState や
+ * window の focus/blur イベントを見て「ユーザーは既にアプリを見ている」と
+ * 判断すると、in-appトースト通知の生成自体を止めてしまう(一度通知を
+ * クリックしてTeams本体にフォーカスを戻すと、以後トーストの元DOM要素
+ * (notification-wrapper)自体が全く作られなくなる)。
+ *
+ * これを防ぐための偽装は、CSP(Content-Security-Policy)の影響を受けない
+ * よう main.js 側で webContents.executeJavaScript() を使って行っている。
+ * (このファイル内で <script> タグを注入する方式は、teams.microsoft.com の
+ *  CSPによりブロックされ、エラーも出ないまま無効化されてしまうため使わない)
+ */
+
+/*
  * ===== 通知(notification-wrapper)の監視 =====
  *
  * 調査の結果、Teams Webの通知トーストは以下の構造で描画されることが分かった:
@@ -78,6 +93,7 @@ const ROOT_STYLE_OVERRIDES = {
   left: 'auto',
   right: 'auto',
   bottom: 'auto',
+  transform: 'none',
   boxSizing: 'border-box',
   margin: '0'
 };
@@ -150,6 +166,17 @@ function bakeComputedStyle(computed, targetStyle) {
     // ウィンドウの中身が丸ごと見えなくなる。ここだけは常に上書きする。
     if (prop === 'visibility') {
       value = 'visible';
+    }
+
+    // Fluent UIのメニュー/ピッカー等はFloating UIによってposition:fixedで
+    // 画面全体の絶対座標に配置されていることが多い。元の(大きな)Teamsウィンドウ
+    // での座標のままだと、小さい通知ウィンドウでは意図した位置に出ず、
+    // 最悪ウィンドウ外に飛んでしまい何も見えなくなる。
+    // ルート要素は別途ROOT_STYLE_OVERRIDESで明示的にリセットするが、
+    // それ以外の(本来fixedであるべきでない)要素にまで焼き込まれてしまった
+    // fixedもここで安全側のabsoluteに倒しておく。
+    if (prop === 'position' && value === 'fixed') {
+      value = 'absolute';
     }
 
     try {
@@ -322,9 +349,20 @@ async function inlineBlobImages(clone) {
   for (const ref of refs) {
     const dataUrl = urlToDataUrl.get(ref.url);
     if (!dataUrl) {
-      // 変換できなかった参照(blob:/https:とも)は別ウィンドウでは
-      // 読み込めない可能性が高いので除去しておく
-      if (ref.kind === 'src') ref.el.removeAttribute('src');
+      // blob: は生成元のレンダラー(Teams本体)でしか有効ではないURLなので、
+      // 別ウィンドウでは絶対に読み込めない → 表示を諦めて除去する。
+      //
+      // 一方 https: は、fetch(credentials:'include')が失敗した(例:絵文字素材の
+      // CDNがCORSを許可しておらずfetchでは取得できない)だけの可能性があり、
+      // 通常の<img src>としてなら通知ウィンドウ側で直接読み込めることがある
+      // (実際、アバター画像はfetch経由で読み込めている一方、絵文字素材の
+      // CDNだけ読み込めず壊れて見える、という事例で確認済み)。
+      // そのため https: の場合は元のURLをそのまま残し、直接読み込みに
+      // 再挑戦させる。それも失敗した場合は notification.html 側の
+      // img onerror ハンドラで非表示にされる。
+      if (ref.kind === 'src' && ref.url.startsWith('blob:')) {
+        ref.el.removeAttribute('src');
+      }
       continue;
     }
     if (ref.kind === 'src') {
@@ -385,11 +423,108 @@ async function extractPopupPayload(popupEl) {
   };
 }
 
-function findNotificationWrapper(node) {
-  if (node.nodeType !== 1) return null;
-  if (node.matches?.(NOTIFICATION_WRAPPER_SELECTOR)) return node;
-  return node.querySelector?.(NOTIFICATION_WRAPPER_SELECTOR) || null;
+// ===== リアクション送信確認オーバーレイなど、role属性を持たない
+//       「演出用」ポップアップの検知 =====
+//
+// 「…」メニューや絵文字ピッカーはrole="menu"等のARIA属性を持つため
+// POPUP_SELECTORで拾えるが、リアクション送信後に大きな絵文字が表示されて
+// 消えていくような「送信確認の演出」は、意味的な役割(ARIA role)を
+// 持たないただのdivであることが多く、POPUP_SELECTORでは検知できない。
+// そのため、こちらは「クリック直後のごく短い時間にトースト領域や
+// document.body直下へ新規に追加された要素」を演出用オーバーレイの候補として
+// 別途監視する。既存のnotification-wrapper自体やその子孫の変化(通常の
+// 中身更新)は対象から除外する。
+const OVERLAY_WATCH_MS = 2000;
+
+function isPartOfExistingWrapper(node) {
+  if (typeof node.closest === 'function' && node.closest(NOTIFICATION_WRAPPER_SELECTOR)) return true;
+  if (typeof node.querySelector === 'function' && node.querySelector(NOTIFICATION_WRAPPER_SELECTOR)) return true;
+  return false;
 }
+
+// 新規追加された要素が「演出用オーバーレイ」候補として妥当かどうかの
+// ごく簡単なフィルタ。画像/絵文字/テキストを何も持たない要素(計測用の
+// ダミーやスクリーンリーダー専用要素など)は除外する。
+function looksLikeOverlayCandidate(node) {
+  if (node.nodeType !== Node.ELEMENT_NODE) return false;
+  if (node.matches?.(NOTIFICATION_WRAPPER_SELECTOR)) return false;
+  if (isPartOfExistingWrapper(node)) return false;
+  const hasVisualContent = !!(node.textContent?.trim() || node.querySelector?.('img, svg'));
+  return hasVisualContent;
+}
+
+function watchForEphemeralOverlay(notifId) {
+  const watchRoots = [document.body];
+  const notifArea = document.querySelector(NOTIFICATION_AREA_HIDE_SELECTOR);
+  if (notifArea) watchRoots.push(notifArea);
+
+  const before = new Set();
+  for (const root of watchRoots) {
+    for (const child of root.children) before.add(child);
+  }
+
+  let done = false;
+  const observer = new MutationObserver(() => {
+    if (done) return;
+    for (const root of watchRoots) {
+      for (const node of root.children) {
+        if (before.has(node)) continue;
+        if (!looksLikeOverlayCandidate(node)) continue;
+
+        done = true;
+        observer.disconnect();
+        captureAndForwardOverlay(notifId, node);
+        return;
+      }
+    }
+  });
+
+  observer.observe(document.body, { childList: true, subtree: true });
+  setTimeout(() => {
+    if (!done) observer.disconnect();
+  }, OVERLAY_WATCH_MS);
+}
+
+async function captureAndForwardOverlay(notifId, sourceEl) {
+  try {
+    const ctx = { counter: 0, rules: [], actionCounter: 0, actionPrefix: 'o', actionTargets: new Map() };
+    const styledClone = cloneWithComputedStyle(sourceEl, true, ctx);
+    const symbolDefs = collectUsedSymbolDefs(styledClone);
+    await inlineBlobImages(styledClone);
+
+    const pseudoStyleTag = ctx.rules.length ? `<style>${ctx.rules.join('\n')}</style>` : '';
+    const defsMarkup = symbolDefs.length
+      ? `<svg style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true"><defs>${symbolDefs.map((d) => d.outerHTML).join('')}</defs></svg>`
+      : '';
+
+    ipcRenderer.send('notification-overlay', {
+      id: notifId,
+      html: `${pseudoStyleTag}${defsMarkup}${styledClone.outerHTML}`
+    });
+
+    // 元の演出要素がDOMから消えたら、通知ウィンドウ側の複製も合わせて消す。
+    // 検知できなかった場合の保険として固定時間の上限も設ける
+    // (通知ウィンドウ側でもCSSアニメーション終了時に自動で消すため、
+    //  これはあくまで保険)。
+    const removalObserver = new MutationObserver(() => {
+      if (!sourceEl.isConnected) {
+        removalObserver.disconnect();
+        ipcRenderer.send('notification-overlay-clear', { id: notifId });
+      }
+    });
+    removalObserver.observe(document.body, { childList: true, subtree: true });
+    setTimeout(() => {
+      removalObserver.disconnect();
+      ipcRenderer.send('notification-overlay-clear', { id: notifId });
+    }, 4000);
+  } catch (err) {
+    console.error('[teams-pwa-wrapper] 演出用オーバーレイの複製に失敗しました', err);
+  }
+}
+
+// NOTE: 以前はaddedNodesの中からwrapperを探すのにこの関数を使っていたが、
+// 検知方式を「毎回全件スキャン+署名diff」に変えたため不要になった
+// (querySelectorAllで直接 NOTIFICATION_WRAPPER_SELECTOR を探しに行く)。
 
 // トースト出現時のスライドイン/フェードインアニメーションや、
 // アイコンのバリアント切り替え(hover/regular⇔filledなど)が完了する前に
@@ -397,7 +532,134 @@ function findNotificationWrapper(node) {
 // transformや、切り替え途中で両方のアイコンが見えている状態など)を
 // そのまま焼き込んでしまい、静止画として見ると崩れて見える。
 // DOM追加を検知してから少し待ち、状態が落ち着いてから複製する。
-const CAPTURE_DELAY_MS = 300;
+//
+// 以前は固定300ms待ってから捕捉していたが、これだと「待っている間に
+// 本物のトーストが消えてしまう」ケース(例: Teams本体ウィンドウが
+// フォーカス/表示されている間はトーストの表示時間がかなり短くなる、など)
+// で、300ms経つ前に要素が消えてしまい、エラーもログも無いままサイレントに
+// 通知を取りこぼしていた。できるだけ早く安定を検知できるよう、
+// 実際のアニメーション終了(あれば)を待つ方式にし、上限だけ保険で残す。
+const CAPTURE_SETTLE_MAX_MS = 300;
+
+// ウィンドウが最小化/非表示状態だとrequestAnimationFrameは発火しない
+// (main.js側でbackgroundThrottling: falseを設定して回避しているが、
+// OSの省電力機能など他要因で万一発火しなかった場合に備え、
+// ここでも上限時間で必ず解決するようにしておく)。
+const NEXT_FRAME_FALLBACK_MS = 300;
+
+function nextAnimationFrame() {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    requestAnimationFrame(finish);
+    setTimeout(finish, NEXT_FRAME_FALLBACK_MS);
+  });
+}
+
+// 要素の登場アニメーションが実際に終わるか、上限時間に達するかの
+// どちらか早い方まで待つ。
+async function waitForEntranceSettle(el) {
+  // アニメーション開始がまだ反映されていない可能性があるので、
+  // 最低1フレームは待ってから状態を見る
+  await nextAnimationFrame();
+  if (!el.isConnected) return;
+
+  try {
+    const anims = el.getAnimations ? el.getAnimations({ subtree: true }) : [];
+    if (anims.length) {
+      await Promise.race([
+        Promise.all(anims.map((a) => a.finished.catch(() => {}))),
+        new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MAX_MS))
+      ]);
+      return;
+    }
+  } catch (err) {
+    // getAnimations非対応/失敗時は下の固定待ちにフォールバック
+  }
+
+  // アニメーションが無い/取得できない場合の保険としての短い固定待ち
+  await new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MAX_MS));
+}
+
+// 通知は必ずしも「毎回まっさらなDOM要素として追加される」とは限らない。
+// Teams側が同じトースト用の要素(スロット)を使い回し、中身
+// (aria-labelledbyが指すテキストなど)だけを差し替えているだけの場合、
+// addedNodesだけを見ていると2件目以降を永遠に検知できない
+// (最初の1件だけ捕まえて、それ以降はずっと来ないように見えてしまう)。
+//
+// これを避けるため、DOM要素の同一性ではなく「中身の見た目」を通知の
+// 識別子として扱う。mutationが起きるたびに、その時点でページ上に
+// 存在する全てのnotification-wrapper要素を見直し、前回把握していた
+// 中身と違っていれば(同じDOM要素が使い回されていても)新しい通知として
+// 処理する。
+const lastSeenSignature = new WeakMap(); // wrapper要素 -> 直近処理した内容の署名
+const processedSignatures = new Set();   // 処理済みの署名(要素が使い回された場合の二重処理防止)
+const MAX_TRACKED_SIGNATURES = 200;
+
+function getWrapperSignature(wrapper) {
+  const idPart = wrapper.getAttribute('aria-labelledby') || '';
+  const textPart = (wrapper.textContent || '').trim().slice(0, 200);
+  return `${idPart}||${textPart}`;
+}
+
+function scanForNewOrChangedWrappers() {
+  const wrappers = document.querySelectorAll(NOTIFICATION_WRAPPER_SELECTOR);
+  for (const wrapper of wrappers) {
+    const signature = getWrapperSignature(wrapper);
+    if (!signature.replace(/\|\|$/, '')) continue; // 中身が空の一瞬の状態はスキップ
+
+    if (lastSeenSignature.get(wrapper) === signature) continue; // この要素については処理済み
+    lastSeenSignature.set(wrapper, signature);
+
+    if (processedSignatures.has(signature)) continue; // 同じ中身を既に処理済み(重複防止)
+    processedSignatures.add(signature);
+    if (processedSignatures.size > MAX_TRACKED_SIGNATURES) {
+      processedSignatures.delete(processedSignatures.values().next().value);
+    }
+
+    handleDetectedWrapper(wrapper);
+  }
+}
+
+async function handleDetectedWrapper(wrapper) {
+  console.log('[teams-pwa-wrapper] 通知要素を検知しました');
+  await waitForEntranceSettle(wrapper);
+
+  if (!wrapper.isConnected) {
+    // ここに来る = 捕捉前に本物のトーストが消えてしまい、
+    // 通知を1件取りこぼした。サイレントに握りつぶさずログに残す。
+    console.warn('[teams-pwa-wrapper] 通知要素が捕捉前に消えたため取りこぼしました');
+    return;
+  }
+
+  try {
+    const payload = await extractNotificationPayload(wrapper);
+    if (payload.html) {
+      trackedWrappers.set(payload.id, wrapper);
+      notificationActionTargets.set(payload.id, payload.actionTargets);
+      // 疑似ホバーはここでは開始しない。ユーザーが実際に通知ウィンドウへ
+      // マウスを乗せている間だけ 'notification-hover' 経由で開始/停止する
+      // (下の ipcRenderer.on('notification-hover', ...) を参照)。
+      // こうしないと、誰も見ていない間もTeams本体の自動消去タイマーが
+      // 永久に止まったままになり、通知が消えなくなってしまう。
+      // actionTargetsはDOM要素参照を含むためIPCで送れない。
+      // シリアライズ可能なフィールドだけを転送する。
+      ipcRenderer.send('notification-detected', {
+        id: payload.id,
+        width: payload.width,
+        html: payload.html
+      });
+    } else {
+      console.warn('[teams-pwa-wrapper] 通知の抽出結果が空でした(html未取得)');
+    }
+  } catch (err) {
+    console.error('[teams-pwa-wrapper] 通知の抽出に失敗しました', err);
+  }
+}
 
 // id -> 元のwrapper要素。通知ウィンドウを表示している間、この要素が
 // Teams側のDOMから消える(=isConnectedがfalseになる)タイミングを
@@ -419,11 +681,9 @@ const submenuActionTargets = new Map();
 // トラッキング終了時にclearIntervalできるようにする。
 const trackedHoverIntervals = new Map();
 
-// 既存のMutationObserverは新規トーストの追加を検知するために
-// document.body配下を常時観測しているので、そのコールバックに相乗りする形で
-// 「表示中としてトラッキングしている要素がまだDOM上に残っているか」も
-// 毎回チェックする。追加検知用に専用のobserverを要素ごとに増やすよりも、
-// 既存の一つのobserverで完結させたほうがシンプルで確実。
+// 既存のMutationObserverは新規/変化した通知の検知のためにdocument.body配下を
+// 常時観測しているので、そのコールバックに相乗りする形で「表示中として
+// トラッキングしている要素がまだDOM上に残っているか」も毎回チェックする。
 function checkTrackedWrapperRemovals() {
   for (const [id, wrapper] of trackedWrappers) {
     if (!wrapper.isConnected) {
@@ -439,47 +699,19 @@ function checkTrackedWrapperRemovals() {
 }
 
 function startNotificationWatcher() {
-  const observer = new MutationObserver((mutations) => {
-    for (const m of mutations) {
-      for (const node of m.addedNodes) {
-        const wrapper = findNotificationWrapper(node);
-        if (!wrapper) continue;
-
-        setTimeout(async () => {
-          if (!wrapper.isConnected) return; // 待っている間に閉じられた場合はスキップ
-
-          try {
-            const payload = await extractNotificationPayload(wrapper);
-            if (payload.html) {
-              trackedWrappers.set(payload.id, wrapper);
-              notificationActionTargets.set(payload.id, payload.actionTargets);
-              // Teams本体の自動消去タイマーは実マウスのホバーでしか止まらないため、
-              // 分離ウィンドウを表示している間、本物のwrapperへ疑似ホバーを
-              // 送り続けて自動消去を止める。
-              trackedHoverIntervals.set(payload.id, simulateHoverStart(wrapper));
-              // actionTargetsはDOM要素参照を含むためIPCで送れない。
-              // シリアライズ可能なフィールドだけを転送する。
-              ipcRenderer.send('notification-detected', {
-                id: payload.id,
-                width: payload.width,
-                html: payload.html
-              });
-            }
-          } catch (err) {
-            console.error('[teams-pwa-wrapper] 通知の抽出に失敗しました', err);
-          }
-        }, CAPTURE_DELAY_MS);
-      }
-    }
-
-    // 通知の追加/削除に限らずDOM変化があるたびに、
-    // トラッキング中の元要素がまだ残っているかを確認する。
-    // (元要素自体の削除も上のmutationsループが検知したこのタイミングで
-    //  既に反映されているため、isConnectedは正しくfalseになっている)
+  const observer = new MutationObserver(() => {
+    // 要素の追加/削除に限らず、中身の書き換え(同じ要素の使い回し)も
+    // 見逃さないよう、mutationが起きるたびに現在の状態を丸ごと見直す。
+    scanForNewOrChangedWrappers();
     checkTrackedWrapperRemovals();
   });
 
-  observer.observe(document.body, { childList: true, subtree: true });
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    characterData: true
+  });
   console.log('[teams-pwa-wrapper] 通知の監視を開始しました');
 }
 
@@ -506,8 +738,9 @@ function setNativeValue(el, value) {
 }
 
 // クイック返信欄の正確な送信ボタンのセレクタは不明なため、
-// 「同じフォーム内のsubmitボタン」→「input欄よりDOM順で後ろにあるボタン」の
-// 順でヒューリスティックに探す。見つからなければ呼び出し側でEnterキー押下に
+// 「同じフォーム内のsubmitボタン」→「data-testid/aria-labelに送信らしき
+// 手がかりを持つ要素」→「input欄よりDOM順で後ろにあるボタン」の順で
+// ヒューリスティックに探す。見つからなければ呼び出し側でEnterキー押下に
 // フォールバックする。
 function findAssociatedSendButton(inputEl, wrapperRoot) {
   const form = inputEl.closest('form');
@@ -517,8 +750,25 @@ function findAssociatedSendButton(inputEl, wrapperRoot) {
   }
 
   const scopeRoot = wrapperRoot && wrapperRoot.isConnected ? wrapperRoot : document.body;
+
+  // DOM順序に依存しない構造(アイコンが入力欄より前にある等)にも対応できるよう、
+  // data-testidやaria-labelに「送信」らしき手がかりを持つ要素を優先的に探す。
+  const HINT_SELECTOR = '[data-testid*="send" i], [aria-label*="送信"], [aria-label*="Send" i]';
+  const hinted = scopeRoot.querySelector(HINT_SELECTOR);
+  if (hinted) return hinted;
+
   const candidates = Array.from(scopeRoot.querySelectorAll('button, [role="button"]'));
   return candidates.find((b) => inputEl.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) || null;
+}
+
+// 送信ボタンが実際に押せる状態か(disabled/aria-disabledでない)を確認する。
+// Reactの状態更新が終わる前に押しても無視されるだけなので、ここで
+// 弾いてEnterキー押下側のフォールバックに回す。
+function isButtonUsable(btn) {
+  if (!btn) return false;
+  if (btn.disabled) return false;
+  if (btn.getAttribute('aria-disabled') === 'true') return false;
+  return true;
 }
 
 // 通知ウィンドウ(別プロセス/別ウィンドウ)側でボタンがクリックされたり、
@@ -546,6 +796,11 @@ ipcRenderer.on('notification-action', (event, action) => {
       const POPUP_SELECTOR = '[role="menu"], [role="dialog"], [role="listbox"], [role="tooltip"], [class*="allout"]';
       const before = new Set(document.querySelectorAll(POPUP_SELECTOR));
 
+      // role="menu"等を持つ通常のポップアップ検知(下のsetTimeout)とは別に、
+      // リアクション送信確認の演出のような role無しオーバーレイの検知も
+      // 並行して開始しておく。両者は独立していて競合しない。
+      watchForEphemeralOverlay(id);
+
       el.click();
 
       setTimeout(async () => {
@@ -567,17 +822,28 @@ ipcRenderer.on('notification-action', (event, action) => {
     } else if (type === 'submit-text') {
       setNativeValue(el, value ?? '');
       el.dispatchEvent(new Event('input', { bubbles: true }));
+      // 一部のReact実装はinputではなくchangeを見ているケースもあるため、
+      // 念のため両方発火させておく
+      el.dispatchEvent(new Event('change', { bubbles: true }));
 
       const wrapperRoot = trackedWrappers.get(id);
-      const sendButton = findAssociatedSendButton(el, wrapperRoot);
-      if (sendButton) {
-        sendButton.click();
-      } else {
-        // 送信ボタンが特定できない場合はEnterキー押下をシミュレートする
-        const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true };
-        el.dispatchEvent(new KeyboardEvent('keydown', opts));
-        el.dispatchEvent(new KeyboardEvent('keyup', opts));
-      }
+
+      // 値をセットした直後は、Reactが再レンダリングして送信ボタンの
+      // disabledを解除するまでの間にタイミングのズレが生じることがある。
+      // 1フレーム待ってから送信操作を行うことで、まだdisabledなボタンを
+      // 押してしまい何も起きない、という事象を避ける。
+      requestAnimationFrame(() => {
+        const sendButton = findAssociatedSendButton(el, wrapperRoot);
+        if (isButtonUsable(sendButton)) {
+          sendButton.click();
+        } else {
+          // 送信ボタンが特定できない/まだ押せない場合はEnterキー押下を
+          // シミュレートする
+          const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true };
+          el.dispatchEvent(new KeyboardEvent('keydown', opts));
+          el.dispatchEvent(new KeyboardEvent('keyup', opts));
+        }
+      });
     }
   } catch (err) {
     console.error('[teams-pwa-wrapper] 通知からの操作の反映に失敗しました', err);
@@ -587,6 +853,77 @@ ipcRenderer.on('notification-action', (event, action) => {
 // 分離ウィンドウがクリックされた/アクション実行後などで閉じられた場合
 // (main.jsの'closed'イベント経由で送られてくる)、元のwrapperがまだ
 // DOM上に残っていても、もう追跡・疑似ホバーを続ける必要はないので掃除する。
+// 通知ウィンドウ側(notification.html)で実際にマウスの出入りがあった時に
+// 送られてくる。この間だけ本物のwrapperへ疑似ホバーを送り、Teams本体の
+// 自動消去タイマーを止める。マウスが離れたら疑似ホバーもやめ、Teams本来の
+// タイマーに委ねる(=何もしなければ、実物のトースト同様に自然に消える)。
+// 通知ウィンドウ側で、リアクションボタンなど個別の操作要素にマウスが
+// 乗った/離れたことが転送されてくる。本物の要素へ実際にmouseenter/mouseover
+// (離れた時はmouseleave/mouseout)を送ってTeams本体のツールチップ表示条件を
+// 満たしてやり、新たに出現したrole="tooltip"要素があれば複製して
+// 通知ウィンドウ側へ転送する。
+ipcRenderer.on('notification-action-hover', (event, { id, actionId, hovering } = {}) => {
+  const el = notificationActionTargets.get(id)?.get(actionId)
+    || submenuActionTargets.get(id)?.get(actionId);
+  if (!el || !el.isConnected) return;
+
+  const opts = { bubbles: true, cancelable: true, view: window };
+
+  if (hovering) {
+    el.dispatchEvent(new MouseEvent('mouseenter', opts));
+    el.dispatchEvent(new MouseEvent('mouseover', opts));
+    try {
+      el.dispatchEvent(new PointerEvent('pointerenter', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+      el.dispatchEvent(new PointerEvent('pointerover', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+    } catch (err) {}
+
+    const TOOLTIP_SELECTOR = '[role="tooltip"]';
+    const before = new Set(document.querySelectorAll(TOOLTIP_SELECTOR));
+
+    setTimeout(async () => {
+      // ホバーが既に外れていたら、遅れて出てきたツールチップは表示しない
+      if (!el.matches(':hover')) return;
+
+      const after = Array.from(document.querySelectorAll(TOOLTIP_SELECTOR));
+      const newTooltip = after.find((c) => !before.has(c));
+      if (!newTooltip) return;
+
+      try {
+        const payload = await extractPopupPayload(newTooltip);
+        ipcRenderer.send('notification-tooltip', { id, actionId, html: payload.html });
+      } catch (err) {
+        // ツールチップは補助的な表示なので、失敗してもフォールバックはしない
+      }
+    }, 150);
+  } else {
+    el.dispatchEvent(new MouseEvent('mouseout', opts));
+    el.dispatchEvent(new MouseEvent('mouseleave', opts));
+    try {
+      el.dispatchEvent(new PointerEvent('pointerout', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+      el.dispatchEvent(new PointerEvent('pointerleave', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+    } catch (err) {}
+    ipcRenderer.send('notification-tooltip-clear', { id, actionId });
+  }
+});
+
+ipcRenderer.on('notification-hover', (event, { id, hovered } = {}) => {
+  const wrapper = trackedWrappers.get(id);
+  if (!wrapper) return;
+
+  if (hovered) {
+    if (!trackedHoverIntervals.has(id)) {
+      trackedHoverIntervals.set(id, simulateHoverStart(wrapper));
+    }
+  } else {
+    const interval = trackedHoverIntervals.get(id);
+    if (interval) {
+      clearInterval(interval);
+      trackedHoverIntervals.delete(id);
+      simulateHoverEnd(wrapper);
+    }
+  }
+});
+
 ipcRenderer.on('notification-window-closed', (event, id) => {
   const interval = trackedHoverIntervals.get(id);
   if (interval) clearInterval(interval);
@@ -606,6 +943,20 @@ contextBridge.exposeInMainWorld('teamsLinuxBridge', {
 // 何もしないとTeams側の自動消去タイマーがそのまま進んでしまう。
 // これを防ぐため、捕捉した瞬間から「ホバーされている」状態を
 // 合成イベントで本物の要素へ送り続け、自動消去を止める。
+// simulateHoverStart()の逆。疑似ホバーをやめる際、mouseleave/pointerleave等も
+// きちんと発火させておく。Teamsの実装によっては、mouseleaveをトリガーに
+// 「そこから改めて自動消去タイマーを開始する」ものもあるため、これを送らずに
+// ただintervalを止めるだけだと消去タイマーがいつまでも再開しない可能性がある。
+function simulateHoverEnd(el) {
+  const opts = { bubbles: true, cancelable: true, view: window };
+  el.dispatchEvent(new MouseEvent('mouseout', opts));
+  el.dispatchEvent(new MouseEvent('mouseleave', opts));
+  try {
+    el.dispatchEvent(new PointerEvent('pointerout', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+    el.dispatchEvent(new PointerEvent('pointerleave', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+  } catch (err) {}
+}
+
 function simulateHoverStart(el) {
   const opts = { bubbles: true, cancelable: true, view: window };
   const fire = () => {

@@ -18,7 +18,7 @@ const NOTIF_FALLBACK_CLOSE_MS = 5 * 60 * 1000; // 5分
 const NOTIF_SIZE_FALLBACK_MS = 800; // レンダラーからの高さ報告が来なかった時の保険
 
 // File / Edit / View などのデフォルトメニューバーを非表示にする
-Menu.setApplicationMenu(null);
+// Menu.setApplicationMenu(null);
 
 function createWindow() {
   // OS標準の通知(Web Notification API経由)は独自の通知ウィンドウと重複するため、
@@ -47,7 +47,13 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       // セッション(ログイン状態)を永続化するための専用パーティション
-      partition: 'persist:teams'
+      partition: 'persist:teams',
+      // ウィンドウが最小化/非表示になるとChromiumはrequestAnimationFrameや
+      // タイマーを大きくスロットリングする(rAFは非表示中はほぼ発火しなくなる)。
+      // preload.js の通知検知処理(waitForEntranceSettle内のnextAnimationFrame等)
+      // はこれに依存しているため、falseにしてスロットリングを無効化しないと
+      // 最小化中は通知の取得処理そのものが止まってしまう。
+      backgroundThrottling: false
     }
   });
 
@@ -256,6 +262,47 @@ ipcMain.on('notification-source-removed', (event, id) => {
 ipcMain.on('notification-action', (event, action) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('notification-action', action);
+  }
+});
+
+// 通知ウィンドウ上でリアクションボタン等にマウスが乗った/離れたことを
+// Teams本体(mainWindow)側のpreload.jsへ中継する。本物の要素へのhover再現と
+// ツールチップの取得はpreload.js側で行う。
+ipcMain.on('notification-action-hover', (event, payload) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('notification-action-hover', payload);
+  }
+});
+
+// リアクション送信確認の演出など、role属性を持たないポップアップの複製を
+// 該当する通知ウィンドウへ中継する。
+ipcMain.on('notification-overlay', (event, { id, html }) => {
+  const win = notificationWindows.find((w) => w.__id === id);
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('notification-overlay', { html });
+  }
+});
+
+ipcMain.on('notification-overlay-clear', (event, { id }) => {
+  const win = notificationWindows.find((w) => w.__id === id);
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('notification-overlay-clear');
+  }
+});
+
+// リアクションボタン等のホバーで取得したツールチップの複製を、
+// 該当する通知ウィンドウへ中継する。
+ipcMain.on('notification-tooltip', (event, { id, actionId, html }) => {
+  const win = notificationWindows.find((w) => w.__id === id);
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('notification-tooltip', { actionId, html });
+  }
+});
+
+ipcMain.on('notification-tooltip-clear', (event, { id, actionId }) => {
+  const win = notificationWindows.find((w) => w.__id === id);
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('notification-tooltip-clear', { actionId });
   }
 });
 

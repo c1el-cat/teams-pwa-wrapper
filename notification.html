@@ -41,11 +41,49 @@
   #notif-submenu:empty {
     display: none;
   }
+
+  /* リアクションボタン等をホバーした時に出るツールチップ。
+     サブメニューより手前に出す想定なのでz-indexを一段高くする。 */
+  #notif-tooltip {
+    position: absolute;
+    z-index: 15;
+    pointer-events: none;
+  }
+  #notif-tooltip:empty {
+    display: none;
+  }
+
+  /* リアクション送信確認の演出(絵文字が大きく表示されてフェードアウトする等)。
+     ウィンドウ全体に重ねて中央に表示し、演出が終わったら自動的に消える。 */
+  #notif-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 20;
+  }
+  #notif-overlay:empty {
+    display: none;
+  }
+  #notif-overlay > * {
+    animation: notif-overlay-pop 1.6s ease-out forwards;
+  }
+  @keyframes notif-overlay-pop {
+    0%   { opacity: 0; transform: scale(0.6); }
+    15%  { opacity: 1; transform: scale(1.05); }
+    25%  { opacity: 1; transform: scale(1); }
+    75%  { opacity: 1; transform: scale(1); }
+    100% { opacity: 0; transform: scale(0.85); }
+  }
 </style>
 </head>
 <body style="position: relative;">
   <div id="container"></div>
   <div id="notif-submenu"></div>
+  <div id="notif-tooltip"></div>
+  <div id="notif-overlay"></div>
 
   <script>
     let notificationId = null;
@@ -97,6 +135,34 @@
       submenuEl.style.top = `${top}px`;
       submenuEl.style.right = `${right}px`;
     }
+
+    // リアクションボタン等(data-notif-action-id)へのマウスの出入りを
+    // 本体側へ転送する。mouseenter/mouseleaveはバブリングしないため、
+    // バブリングするmouseover/mouseoutをdocumentで拾い、closest()で
+    // 対象要素を判定する。
+    let currentHoverActionId = null;
+
+    function setHoverActionId(actionId) {
+      if (actionId === currentHoverActionId) return;
+      if (currentHoverActionId) {
+        window.notificationBridge?.hoverAction(notificationId, currentHoverActionId, false);
+      }
+      currentHoverActionId = actionId;
+      if (actionId) {
+        window.notificationBridge?.hoverAction(notificationId, actionId, true);
+      }
+    }
+
+    document.addEventListener('mouseover', (e) => {
+      const target = e.target.closest?.('[data-notif-action-id]');
+      setHoverActionId(target ? target.getAttribute('data-notif-action-id') : null);
+    });
+
+    document.addEventListener('mouseout', (e) => {
+      // ウィンドウの外へマウスが抜けた場合(relatedTargetが無い)は
+      // ホバー中の要素を確実に解除しておく
+      if (!e.relatedTarget) setHoverActionId(null);
+    });
 
     document.addEventListener('click', (e) => {
       if (e.button !== 0) return;
@@ -198,6 +264,63 @@
           window.notificationBridge?.reportSize(notificationId, bottom);
         }
       });
+    });
+
+    // リアクションボタン等をホバーした時に出るツールチップ。
+    // ホバー中のトリガー要素の近くに浮かせて表示する(位置決めは
+    // サブメニューと同じロジックを流用)。
+    window.notificationBridge?.onTooltip(({ actionId, html }) => {
+      const tooltipEl = document.getElementById('notif-tooltip');
+      if (!tooltipEl) return;
+
+      tooltipEl.innerHTML = html || '';
+      tooltipEl.querySelectorAll('img').forEach((img) => {
+        img.addEventListener('error', () => {
+          img.style.display = 'none';
+        });
+      });
+
+      requestAnimationFrame(() => {
+        const anchor = actionId
+          ? document.querySelector(`[data-notif-action-id="${CSS.escape(actionId)}"]`)
+          : null;
+        positionSubmenu(tooltipEl, anchor);
+      });
+    });
+
+    window.notificationBridge?.onTooltipClear((actionId) => {
+      // ホバーが既に別の要素に移っている場合は、古いclear要求で
+      // 新しいツールチップを消してしまわないようにする
+      if (actionId && actionId !== currentHoverActionId) return;
+      const tooltipEl = document.getElementById('notif-tooltip');
+      if (tooltipEl) tooltipEl.innerHTML = '';
+    });
+
+    // リアクション送信確認の演出(絵文字が大きく表示されてフェードアウトする等)。
+    // 中央にオーバーレイ表示し、CSSアニメーション終了 or 本体側からの
+    // clear通知のどちらか早い方で消す。
+    window.notificationBridge?.onOverlay((html) => {
+      const overlayEl = document.getElementById('notif-overlay');
+      if (!overlayEl) return;
+
+      overlayEl.innerHTML = html || '';
+      overlayEl.querySelectorAll('img').forEach((img) => {
+        img.addEventListener('error', () => {
+          img.style.display = 'none';
+        });
+      });
+
+      const child = overlayEl.firstElementChild;
+      if (child) {
+        child.addEventListener('animationend', () => {
+          if (overlayEl.firstElementChild === child) overlayEl.innerHTML = '';
+        }, { once: true });
+      }
+    });
+
+    window.notificationBridge?.onOverlayClear(() => {
+      const overlayEl = document.getElementById('notif-overlay');
+      if (overlayEl) overlayEl.innerHTML = '';
     });
   </script>
 </body>
