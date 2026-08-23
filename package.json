@@ -1,0 +1,25 @@
+{
+  "name": "teams-pwa-wrapper",
+  "version": "0.1.0",
+  "description": "An unofficial Linux desktop wrapper for Microsoft Teams PWA",
+  "main": "main.js",
+  "author": "Yuki Kimura <yuk1@c1el-cat.net>",
+  "homepage": "https://c1el-cat.net",
+  "scripts": {
+    "start": "electron . --no-sandbox",
+    "dist": "electron-builder --linux deb"
+  },
+  "build": {
+    "appId": "net.c1el-cat.teams_pwa_wrapper",
+    "productName": "Teams-PWA-Wrapper",
+    "linux": {
+      "target": ["deb"],
+      "category": "Network",
+      "maintainer": "Yuki Kimura <yuk1@c1el-cat.net>"
+    }
+  },
+  "devDependencies": {
+    "electron": "^31.0.0",
+    "electron-builder": "^24.13.3"
+  }
+}

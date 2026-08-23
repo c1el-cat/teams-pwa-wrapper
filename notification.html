@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    overflow: hidden;
+    font-family: -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    -webkit-user-select: none;
+    user-select: none;
+    cursor: pointer;
+  }
+
+  /* #container配下はTeams本体からクローンされたDOM(computed styleを
+     inline化済み)なので、ここでは余計な見た目のCSSを持たせない。
+     幅だけウィンドウ幅に合わせる。 */
+  #container {
+    width: 100%;
+  }
+</style>
+</head>
+<body>
+  <div id="container"></div>
+
+  <script>
+    let notificationId = null;
+
+    document.addEventListener('click', (e) => {
+      if (e.button !== 0) return;
+      window.notificationBridge?.notifyClicked();
+    });
+
+    window.notificationBridge?.onPayload((data) => {
+      notificationId = data.id;
+
+      const container = document.getElementById('container');
+      // preload.js側でcomputed styleを焼き込み、notification-preload.js側で
+      // 危険なタグ/属性を除去済みのHTMLをそのまま描画する。
+      // (Teams本来の見た目をそのまま複製するための innerHTML 利用)
+      container.innerHTML = data.html;
+
+      // blob:除去で漏れたものや、その他の理由で読み込みに失敗した画像は
+      // 壊れたアイコン/altテキストをそのまま見せず非表示にする
+      container.querySelectorAll('img').forEach((img) => {
+        img.addEventListener('error', () => {
+          img.style.display = 'none';
+        });
+      });
+
+      // レイアウト確定後の実際の高さをメインプロセスへ報告し、
+      // ウィンドウサイズをコンテンツに合わせてから表示してもらう
+      requestAnimationFrame(() => {
+        const target = container.firstElementChild || container;
+        window.notificationBridge?.reportSize(notificationId, target.offsetHeight);
+      });
+    });
+  </script>
+</body>
+</html>
