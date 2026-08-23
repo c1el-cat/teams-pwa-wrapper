@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, screen, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, screen, Menu, session } = require('electron');
 const path = require('path');
 
 let mainWindow;
@@ -8,15 +8,36 @@ const NOTIF_WIDTH_FALLBACK = 340; // 実測幅が取れなかった時のデフ�
 const NOTIF_MIN_WIDTH = 260;
 const NOTIF_MAX_WIDTH = 480;
 const NOTIF_MIN_HEIGHT = 60;
-const NOTIF_MAX_HEIGHT = 260;
+const NOTIF_MAX_HEIGHT = 360; // リアクションピッカー等のサブメニューを追加表示できるよう余裕を持たせる
 const NOTIF_MARGIN = 12;
-const NOTIF_AUTO_CLOSE_MS = 6000;
+// 通知は基本的に「Teams側の元のトースト要素が消えたタイミング」で閉じる
+// (preload.jsが検知して'notification-source-removed'を送ってくる)。
+// これは、その仕組みが何らかの理由で働かなかった場合の保険的な上限であり、
+// 通常はここまで待たずにもっと早く閉じる。
+const NOTIF_FALLBACK_CLOSE_MS = 5 * 60 * 1000; // 5分
 const NOTIF_SIZE_FALLBACK_MS = 800; // レンダラーからの高さ報告が来なかった時の保険
 
 // File / Edit / View などのデフォルトメニューバーを非表示にする
 Menu.setApplicationMenu(null);
 
 function createWindow() {
+  // OS標準の通知(Web Notification API経由)は独自の通知ウィンドウと重複するため、
+  // このパーティションでは notifications パーミッションを常に拒否し、
+  // Chromium/Electronがnative OS通知を出さないようにする。
+  // (Teams本体のJSには一切手を加えないので、preload.jsのDOM監視ベースの
+  //  独自通知には影響しない)
+  const teamsSession = session.fromPartition('persist:teams');
+
+  teamsSession.setPermissionCheckHandler((webContents, permission) => {
+    if (permission === 'notifications') return false;
+    return true;
+  });
+
+  teamsSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    if (permission === 'notifications') return callback(false);
+    callback(true);
+  });
+
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
@@ -103,7 +124,11 @@ function showNotificationWindow(payload) {
     alwaysOnTop: true,
     skipTaskbar: true,
     resizable: false,
-    focusable: false,
+    // クイック返信欄への文字入力等を受け付けるにはフォーカス可能である必要がある。
+    // ただし表示された瞬間に他アプリの操作を奪うのは避けたいので、
+    // 初期表示はshowInactive()で行い、実際にクリックされた時だけOSが
+    // 自然にフォーカスを移す形にする。
+    focusable: true,
     show: false, // 実サイズが確定してから表示する
     webPreferences: {
       preload: path.join(__dirname, 'notification-preload.js'),
@@ -132,12 +157,28 @@ function showNotificationWindow(payload) {
     const h = clamp(Math.ceil(height || NOTIF_MIN_HEIGHT), NOTIF_MIN_HEIGHT, NOTIF_MAX_HEIGHT);
     notifWin.setContentSize(targetWidth, h);
     repositionNotificationWindows();
-    notifWin.show();
+    notifWin.showInactive();
+  };
+
+  // サブメニュー(リアクションピッカー等)の追加表示で内容の高さが変わった時にも
+  // 追従してリサイズできるよう、初回表示後もこのチャンネルは生かしたままにする
+  // (.onceではなく.onで登録)。
+  const resizeToContent = (height) => {
+    if (notifWin.isDestroyed()) return;
+    const h = clamp(Math.ceil(height || NOTIF_MIN_HEIGHT), NOTIF_MIN_HEIGHT, NOTIF_MAX_HEIGHT);
+    notifWin.setContentSize(targetWidth, h);
+    repositionNotificationWindows();
   };
 
   const sizeChannel = `notification-content-size:${payload.id}`;
-  const sizeListener = (event, size) => revealOnce(size?.height);
-  ipcMain.once(sizeChannel, sizeListener);
+  const sizeListener = (event, size) => {
+    if (!revealed) {
+      revealOnce(size?.height);
+    } else {
+      resizeToContent(size?.height);
+    }
+  };
+  ipcMain.on(sizeChannel, sizeListener);
 
   // レンダラーからの高さ報告が来ない場合に備えた保険(固定サイズで表示)
   const fallbackTimer = setTimeout(() => revealOnce(NOTIF_MIN_HEIGHT), NOTIF_SIZE_FALLBACK_MS);
@@ -147,10 +188,12 @@ function showNotificationWindow(payload) {
     notifWin.close();
   };
 
-  const autoCloseTimer = setTimeout(closeThisWindow, NOTIF_AUTO_CLOSE_MS);
+  // 元要素の消滅通知が何らかの理由で来なかった場合の保険。
+  // 通常はこれより先に'notification-source-removed'で閉じられる。
+  const fallbackCloseTimer = setTimeout(closeThisWindow, NOTIF_FALLBACK_CLOSE_MS);
 
   notifWin.on('closed', () => {
-    clearTimeout(autoCloseTimer);
+    clearTimeout(fallbackCloseTimer);
     clearTimeout(fallbackTimer);
     ipcMain.removeListener(sizeChannel, sizeListener);
 
@@ -176,6 +219,11 @@ function showNotificationWindow(payload) {
   };
 }
 
+function closeNotificationById(id) {
+  const win = notificationWindows.find((w) => w.__id === id);
+  if (win && !win.isDestroyed()) win.close();
+}
+
 ipcMain.on('notification-window-clicked', (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (win && win.__onClickHandler) win.__onClickHandler();
@@ -189,6 +237,44 @@ ipcMain.on('notification-detected', (event, payload) => {
 // ページ側でNotificationインスタンスの.close()が呼ばれた時、
 // 対応する分離ウィンドウを閉じる
 ipcMain.on('notification-instance-closed', (event, id) => {
+  closeNotificationById(id);
+});
+
+// Teams側の元のトースト要素(DOM)が画面から消えたことをpreload.jsが検知した時、
+// 対応する分離ウィンドウも同じタイミングで閉じる。
+// これにより、固定秒数の自動クローズではなく「元の通知が表示されている間だけ
+// こちらの通知も表示され続ける」動きになる(通話着信のような、Teams側が長く
+// 出し続ける通知にもそのまま追従する)。
+ipcMain.on('notification-source-removed', (event, id) => {
+  closeNotificationById(id);
+});
+
+// 通知ウィンドウ上でのボタンクリックやクイック返信の送信を、
+// Teams本体(mainWindow)側のpreload.jsへ中継する。
+// 実際の操作(応答/拒否/送信)はpreload.js側で、対応する
+// 「本物の(画面には出していないだけの)要素」に対して代理実行される。
+ipcMain.on('notification-action', (event, action) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('notification-action', action);
+  }
+});
+
+// 「…」メニューや絵文字リアクションピッカーなど、複製に成功したポップアップの
+// HTMLを、対応する通知ウィンドウへ中継して表示させる。
+ipcMain.on('notification-submenu', (event, { id, html }) => {
   const win = notificationWindows.find((w) => w.__id === id);
-  if (win && !win.isDestroyed()) win.close();
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('notification-submenu', { html });
+  }
+});
+
+// 「…」その他操作や絵文字リアクションなど、Teams本体側にメニュー/ピッカーが
+// 新たに開いた場合、そのUIはmainWindow側にしか描画されないため、
+// ユーザーが操作を続けられるようmainWindowを前面に出す。
+// (通知ウィンドウ自体は閉じない。クイック返信など通知内で完結する操作には影響しない)
+ipcMain.on('notification-action-opened-popup', (event) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  }
 });

@@ -20,17 +20,136 @@
   #container {
     width: 100%;
   }
+
+  /* クイック返信欄などの入力系要素は、通知全体のcursor:pointer/
+     user-select:noneの影響を受けず、通常の文字入力として振る舞わせる */
+  #container input,
+  #container textarea,
+  #container [contenteditable="true"] {
+    cursor: text;
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  /* 「…」メニューや絵文字リアクションピッカーなど、後から複製されたポップアップ。
+     本来のTeams UIと同じく、トリガーボタンの近くに浮かせて表示する
+     (レイアウトを押し広げず、既存内容の上にオーバーレイする)。 */
+  #notif-submenu {
+    position: absolute;
+    z-index: 10;
+  }
+  #notif-submenu:empty {
+    display: none;
+  }
 </style>
 </head>
-<body>
+<body style="position: relative;">
   <div id="container"></div>
+  <div id="notif-submenu"></div>
 
   <script>
     let notificationId = null;
+    // サブメニュー(リアクションピッカー等)を開いたトリガー要素。
+    // 届いたポップアップをこの要素の近くに配置するために使う。
+    let pendingSubmenuAnchor = null;
+
+    // input/textarea/contenteditableなど「文字入力を受け付ける要素」。
+    // これらのクリックは「通知全体がクリックされた(=Teamsを前面に出して閉じる)」
+    // 動作とは区別し、通常通りフォーカス&入力できるようにする。
+    const TEXT_ENTRY_SELECTOR = 'input, textarea, [contenteditable="true"]';
+
+    // 通知本体+サブメニュー(表示されていれば)を合わせた高さをmainプロセスへ
+    // 報告し、ウィンドウサイズを追従させる。
+    function reportTotalSize() {
+      window.notificationBridge?.reportSize(notificationId, document.body.scrollHeight);
+    }
+
+    function collapseSubmenu() {
+      const submenuEl = document.getElementById('notif-submenu');
+      if (submenuEl && submenuEl.innerHTML) {
+        submenuEl.innerHTML = '';
+        submenuEl.style.top = '';
+        submenuEl.style.left = '';
+        submenuEl.style.right = '';
+        requestAnimationFrame(reportTotalSize);
+      }
+    }
+
+    // サブメニューを、それを開いたトリガーボタンの近く(すぐ下・右端揃え)に
+    // 浮かせて配置する。ウィンドウ幅を超えてはみ出す場合は左右を調整する。
+    function positionSubmenu(submenuEl, anchorEl) {
+      submenuEl.style.left = 'auto';
+      if (!anchorEl || !anchorEl.isConnected) {
+        submenuEl.style.top = '8px';
+        submenuEl.style.right = '8px';
+        return;
+      }
+      const anchorRect = anchorEl.getBoundingClientRect();
+      const submenuRect = submenuEl.getBoundingClientRect();
+
+      let top = anchorRect.bottom + 6;
+      let right = document.body.clientWidth - anchorRect.right;
+      if (right < 4) right = 4;
+      if (right + submenuRect.width > document.body.clientWidth - 4) {
+        right = Math.max(4, document.body.clientWidth - submenuRect.width - 4);
+      }
+
+      submenuEl.style.top = `${top}px`;
+      submenuEl.style.right = `${right}px`;
+    }
 
     document.addEventListener('click', (e) => {
       if (e.button !== 0) return;
+
+      const actionTarget = e.target.closest?.('[data-notif-action-id]');
+      if (actionTarget) {
+        if (actionTarget.matches(TEXT_ENTRY_SELECTOR)) {
+          return; // 入力欄へのフォーカスとして扱う。通知は閉じない
+        }
+        // ボタン等: そのボタン固有の操作として代理実行してもらう
+        const actionId = actionTarget.getAttribute('data-notif-action-id');
+
+        // サブメニュー内の項目クリックでなければ、「このボタンがサブメニューを
+        // 開いた可能性がある」トリガーとして記憶しておく(絵文字ピッカー等の
+        // 表示位置決めに使う)。
+        if (!actionTarget.closest('#notif-submenu')) {
+          pendingSubmenuAnchor = actionTarget;
+        }
+
+        window.notificationBridge?.sendAction(notificationId, actionId, 'click');
+
+        // サブメニュー(リアクションピッカー等)内の項目を選んだ場合は、
+        // 選択後にメニュー自体を閉じるのが自然な挙動なので畳んでおく。
+        if (actionTarget.closest('#notif-submenu')) {
+          collapseSubmenu();
+        }
+        return;
+      }
+
       window.notificationBridge?.notifyClicked();
+    });
+
+    // クイック返信欄でEnter(Shift+Enterは除く)が押されたら、
+    // 入力内容を送信操作としてTeams本体側へ転送する。
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.shiftKey) return;
+
+      const target = e.target.closest?.('[data-notif-action-id]');
+      if (!target || !target.matches(TEXT_ENTRY_SELECTOR)) return;
+
+      const value = 'value' in target ? target.value : target.textContent;
+      if (!value) return;
+
+      e.preventDefault();
+      const actionId = target.getAttribute('data-notif-action-id');
+      window.notificationBridge?.sendAction(notificationId, actionId, 'submit-text', value);
+
+      // 二重送信防止のため入力欄をロックしておく。
+      // 通知自体は、この後Teams側の元トーストが消えたタイミングで
+      // 自動的に閉じられる。
+      if ('value' in target) target.value = '';
+      target.setAttribute('disabled', 'true');
+      if (target.isContentEditable) target.setAttribute('contenteditable', 'false');
     });
 
     window.notificationBridge?.onPayload((data) => {
@@ -52,9 +171,32 @@
 
       // レイアウト確定後の実際の高さをメインプロセスへ報告し、
       // ウィンドウサイズをコンテンツに合わせてから表示してもらう
+      requestAnimationFrame(reportTotalSize);
+    });
+
+    // 「…」メニューや絵文字リアクションピッカーなど、後から複製されて
+    // 届いたポップアップを、それを開いたトリガーの近くに浮かせて表示する。
+    window.notificationBridge?.onSubmenu((html) => {
+      const submenuEl = document.getElementById('notif-submenu');
+      if (!submenuEl) return;
+
+      submenuEl.innerHTML = html || '';
+
+      submenuEl.querySelectorAll('img').forEach((img) => {
+        img.addEventListener('error', () => {
+          img.style.display = 'none';
+        });
+      });
+
       requestAnimationFrame(() => {
-        const target = container.firstElementChild || container;
-        window.notificationBridge?.reportSize(notificationId, target.offsetHeight);
+        positionSubmenu(submenuEl, pendingSubmenuAnchor);
+
+        // オーバーレイなので通常はウィンドウを押し広げないが、配置の結果
+        // 現在のウィンドウ高さより下にはみ出す場合だけ高さを追従させる。
+        const bottom = submenuEl.offsetTop + submenuEl.offsetHeight;
+        if (bottom > document.body.clientHeight) {
+          window.notificationBridge?.reportSize(notificationId, bottom);
+        }
       });
     });
   </script>

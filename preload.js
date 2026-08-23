@@ -85,6 +85,32 @@ const ROOT_STYLE_OVERRIDES = {
 // 危険/不要なタグはクローン対象から除外する
 const SKIP_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'link', 'noscript']);
 
+// ボタンや入力欄など「操作できる要素」の集合。
+// 通知をインタラクティブにするため、これらのクローンには
+// data-notif-action-id という一意なIDを振り、同じIDで元要素(Teams本体側の、
+// CSSで隠しているだけの本物のDOM)をctx.actionTargetsに記録しておく。
+// 後で通知ウィンドウ側でクリック/Enterが起きたら、このIDを手掛かりに
+// 元要素へ実際の操作(click()や値のセット+送信)を代理で行うことで、
+// 「見た目はクローンだが、操作結果はTeams本体にそのまま反映される」を実現する。
+const INTERACTIVE_SELECTOR = 'button, [role="button"], input, textarea, [contenteditable="true"], [role="textbox"]';
+
+function tagInteractiveElement(sourceEl, clone, ctx) {
+  if (!sourceEl.matches?.(INTERACTIVE_SELECTOR)) return;
+  const actionId = `${ctx.actionPrefix || 'a'}${ctx.actionCounter++}`;
+  clone.setAttribute('data-notif-action-id', actionId);
+  ctx.actionTargets.set(actionId, sourceEl);
+
+  // ホバー時だけ操作可能になるボタン(クイック返信送信/通話応答など)は、
+  // 非ホバー状態でキャプチャすると pointer-events:none や opacity:0 が
+  // 焼き込まれ、見た目はあってもクリックが素通りしてしまう。
+  // 通知ウィンドウでは常に「操作可能な状態」として扱いたいので、
+  // 対象要素自身には明示的にクリック可能な状態を強制する。
+  clone.style.setProperty('pointer-events', 'auto', 'important');
+  if (parseFloat(getComputedStyle(clone).opacity || '1') === 0) {
+    clone.style.setProperty('opacity', '1', 'important');
+  }
+}
+
 function sanitizeClonedAttributes(el) {
   for (const attr of Array.from(el.attributes)) {
     const name = attr.name.toLowerCase();
@@ -177,6 +203,7 @@ function cloneWithComputedStyle(sourceEl, isRoot, ctx) {
 
   capturePseudoElements(sourceEl, clone, ctx);
   sanitizeClonedAttributes(clone);
+  tagInteractiveElement(sourceEl, clone, ctx);
 
   for (const child of Array.from(sourceEl.childNodes)) {
     if (child.nodeType === Node.TEXT_NODE) {
@@ -220,10 +247,21 @@ function collectUsedSymbolDefs(clone) {
   return defs;
 }
 
-// blob: URLを実データ(Base64のdata:URL)に変換して埋め込む。
-// 対象は <img src="blob:..."> と、style.backgroundImageに含まれるblob:参照。
-// fetch()はpreload自身が動いているページ(=blobの発行元)と同じコンテキストで
-// 実行されるため、blobレジストリを問題なく参照できる。
+// blob: URL、および http(s): の外部画像URL(ユーザーのアバター等)を
+// 実データ(Base64のdata:URL)に変換して埋め込む。
+// 対象は <img src="..."> と、style.backgroundImageに含まれる参照。
+//
+// アバター画像などは署名/トークン付きの一時URLであることが多く、かつ
+// teams.microsoft.comのCookieやRefererが揃って初めて読み込めることがある。
+// 通知は別ウィンドウ(file://から読み込むnotification.html)で表示するため、
+// そのウィンドウが直接<img src="https://...">を読み込もうとしても
+// Cookie/Refererが無く弾かれてしまい、アイコンが空白になってしまう。
+// そのためfetch()はpreload自身が動いているページ(=Teams本体の認証済み
+// コンテキスト)側で行い、Cookieも送った上でBase64化してからHTML文字列に
+// 埋め込んで転送する。これで通知ウィンドウ側は自分では何も取得しに行かず、
+// 埋め込み済みのdata:URLをそのまま表示するだけで済む。
+const INLINABLE_URL_RE = /^(?:blob:|https?:)/i;
+
 function collectBlobRefs(clone) {
   const refs = [];
   const urls = new Set();
@@ -231,14 +269,14 @@ function collectBlobRefs(clone) {
   const visit = (el) => {
     if (el.tagName === 'IMG') {
       const src = el.getAttribute('src') || '';
-      if (/^blob:/i.test(src)) {
+      if (INLINABLE_URL_RE.test(src)) {
         refs.push({ kind: 'src', el, url: src });
         urls.add(src);
       }
     }
     const bgImage = el.style.backgroundImage;
-    if (bgImage && bgImage.includes('blob:')) {
-      const match = bgImage.match(/url\(["']?(blob:[^"')]+)["']?\)/i);
+    if (bgImage) {
+      const match = bgImage.match(/url\(["']?((?:blob:|https?:)[^"')]+)["']?\)/i);
       if (match) {
         refs.push({ kind: 'bg', el, url: match[1] });
         urls.add(match[1]);
@@ -252,8 +290,14 @@ function collectBlobRefs(clone) {
 }
 
 function blobUrlToDataUrl(url) {
-  return fetch(url)
-    .then((res) => res.blob())
+  // credentials: 'include' を付けることで、teams.microsoft.com向けの
+  // Cookieが必要なアバター画像等も(同一オリジンである限り)取得できるようにする。
+  // blob: URLに対してこのオプションは無害(単に無視される)。
+  return fetch(url, { credentials: 'include' })
+    .then((res) => {
+      if (!res.ok) throw new Error(`image fetch failed: ${res.status}`);
+      return res.blob();
+    })
     .then((blob) => new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);
@@ -278,7 +322,8 @@ async function inlineBlobImages(clone) {
   for (const ref of refs) {
     const dataUrl = urlToDataUrl.get(ref.url);
     if (!dataUrl) {
-      // 変換できなかったblob:参照は別ウィンドウでは読み込めないので除去しておく
+      // 変換できなかった参照(blob:/https:とも)は別ウィンドウでは
+      // 読み込めない可能性が高いので除去しておく
       if (ref.kind === 'src') ref.el.removeAttribute('src');
       continue;
     }
@@ -292,7 +337,7 @@ async function inlineBlobImages(clone) {
 
 async function extractNotificationPayload(wrapper) {
   const title = extractTitle(wrapper);
-  const ctx = { counter: 0, rules: [] };
+  const ctx = { counter: 0, rules: [], actionCounter: 0, actionPrefix: 'a', actionTargets: new Map() };
   const styledClone = cloneWithComputedStyle(wrapper, true, ctx);
   const symbolDefs = collectUsedSymbolDefs(styledClone);
 
@@ -310,7 +355,33 @@ async function extractNotificationPayload(wrapper) {
   return {
     id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     width,
-    html: `${pseudoStyleTag}${defsMarkup}${styledClone.outerHTML}`
+    html: `${pseudoStyleTag}${defsMarkup}${styledClone.outerHTML}`,
+    // actionTargetsはDOM要素そのものを値に持つMapなのでIPCでは送れない
+    // (structured cloneできない)。preload.js内部だけで保持して使う。
+    actionTargets: ctx.actionTargets
+  };
+}
+
+// 「…」その他の操作メニューや、絵文字リアクションピッカーなど、
+// クリック/ホバーで新たにポータル表示されるポップアップ要素を複製する。
+// wrapper本体と同じ「computed styleを焼き込み、操作可能要素にはIDを振る」
+// 処理を再利用しつつ、actionIdの名前空間だけ 's' プレフィックスで
+// 通知本体側('a'プレフィックス)と衝突しないよう分離する。
+async function extractPopupPayload(popupEl) {
+  const ctx = { counter: 0, rules: [], actionCounter: 0, actionPrefix: 's', actionTargets: new Map() };
+  const styledClone = cloneWithComputedStyle(popupEl, true, ctx);
+  const symbolDefs = collectUsedSymbolDefs(styledClone);
+
+  await inlineBlobImages(styledClone);
+
+  const pseudoStyleTag = ctx.rules.length ? `<style>${ctx.rules.join('\n')}</style>` : '';
+  const defsMarkup = symbolDefs.length
+    ? `<svg style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true"><defs>${symbolDefs.map((d) => d.outerHTML).join('')}</defs></svg>`
+    : '';
+
+  return {
+    html: `${pseudoStyleTag}${defsMarkup}${styledClone.outerHTML}`,
+    actionTargets: ctx.actionTargets
   };
 }
 
@@ -328,6 +399,45 @@ function findNotificationWrapper(node) {
 // DOM追加を検知してから少し待ち、状態が落ち着いてから複製する。
 const CAPTURE_DELAY_MS = 300;
 
+// id -> 元のwrapper要素。通知ウィンドウを表示している間、この要素が
+// Teams側のDOMから消える(=isConnectedがfalseになる)タイミングを
+// 監視するために保持しておく。
+const trackedWrappers = new Map();
+
+// id -> Map(actionId -> 元のインタラクティブ要素)。
+// 通知ウィンドウ側からの操作(クリック/クイック返信の送信)を、
+// 対応する本物の要素へ代理で反映させるために使う。
+const notificationActionTargets = new Map();
+
+// id -> Map(subActionId -> 元のインタラクティブ要素)。
+// 「…」メニューや絵文字リアクションピッカーなど、後から複製したポップアップ内の
+// ボタンに対応する本物の要素。notificationActionTargetsとは別に管理し、
+// ポップアップが開き直すたびに丸ごと入れ替える。
+const submenuActionTargets = new Map();
+
+// id -> setIntervalのID。simulateHoverStart()が返すintervalを保持し、
+// トラッキング終了時にclearIntervalできるようにする。
+const trackedHoverIntervals = new Map();
+
+// 既存のMutationObserverは新規トーストの追加を検知するために
+// document.body配下を常時観測しているので、そのコールバックに相乗りする形で
+// 「表示中としてトラッキングしている要素がまだDOM上に残っているか」も
+// 毎回チェックする。追加検知用に専用のobserverを要素ごとに増やすよりも、
+// 既存の一つのobserverで完結させたほうがシンプルで確実。
+function checkTrackedWrapperRemovals() {
+  for (const [id, wrapper] of trackedWrappers) {
+    if (!wrapper.isConnected) {
+      trackedWrappers.delete(id);
+      notificationActionTargets.delete(id);
+      submenuActionTargets.delete(id);
+      const interval = trackedHoverIntervals.get(id);
+      if (interval) clearInterval(interval);
+      trackedHoverIntervals.delete(id);
+      ipcRenderer.send('notification-source-removed', id);
+    }
+  }
+}
+
 function startNotificationWatcher() {
   const observer = new MutationObserver((mutations) => {
     for (const m of mutations) {
@@ -341,7 +451,19 @@ function startNotificationWatcher() {
           try {
             const payload = await extractNotificationPayload(wrapper);
             if (payload.html) {
-              ipcRenderer.send('notification-detected', payload);
+              trackedWrappers.set(payload.id, wrapper);
+              notificationActionTargets.set(payload.id, payload.actionTargets);
+              // Teams本体の自動消去タイマーは実マウスのホバーでしか止まらないため、
+              // 分離ウィンドウを表示している間、本物のwrapperへ疑似ホバーを
+              // 送り続けて自動消去を止める。
+              trackedHoverIntervals.set(payload.id, simulateHoverStart(wrapper));
+              // actionTargetsはDOM要素参照を含むためIPCで送れない。
+              // シリアライズ可能なフィールドだけを転送する。
+              ipcRenderer.send('notification-detected', {
+                id: payload.id,
+                width: payload.width,
+                html: payload.html
+              });
             }
           } catch (err) {
             console.error('[teams-pwa-wrapper] 通知の抽出に失敗しました', err);
@@ -349,6 +471,12 @@ function startNotificationWatcher() {
         }, CAPTURE_DELAY_MS);
       }
     }
+
+    // 通知の追加/削除に限らずDOM変化があるたびに、
+    // トラッキング中の元要素がまだ残っているかを確認する。
+    // (元要素自体の削除も上のmutationsループが検知したこのタイミングで
+    //  既に反映されているため、isConnectedは正しくfalseになっている)
+    checkTrackedWrapperRemovals();
   });
 
   observer.observe(document.body, { childList: true, subtree: true });
@@ -360,6 +488,140 @@ window.addEventListener('DOMContentLoaded', () => {
   startNotificationWatcher();
 });
 
+// React管理下のinput/textareaは、単に.valueへ代入しただけでは
+// Reactの内部状態と同期せず、送信ボタンが無効なままだったりする。
+// ネイティブのvalueセッターを直接呼んでからinputイベントを発火させることで、
+// 実際にユーザーが入力した場合と同じ経路でReactに変更を伝える。
+function setNativeValue(el, value) {
+  const tag = el.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    const proto = tag === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) {
+      setter.call(el, value);
+      return;
+    }
+  }
+  el.value = value;
+}
+
+// クイック返信欄の正確な送信ボタンのセレクタは不明なため、
+// 「同じフォーム内のsubmitボタン」→「input欄よりDOM順で後ろにあるボタン」の
+// 順でヒューリスティックに探す。見つからなければ呼び出し側でEnterキー押下に
+// フォールバックする。
+function findAssociatedSendButton(inputEl, wrapperRoot) {
+  const form = inputEl.closest('form');
+  if (form) {
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) return submitBtn;
+  }
+
+  const scopeRoot = wrapperRoot && wrapperRoot.isConnected ? wrapperRoot : document.body;
+  const candidates = Array.from(scopeRoot.querySelectorAll('button, [role="button"]'));
+  return candidates.find((b) => inputEl.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) || null;
+}
+
+// 通知ウィンドウ(別プロセス/別ウィンドウ)側でボタンがクリックされたり、
+// クイック返信でEnterが押された時、メインプロセス経由でここへ転送されてくる。
+// 実際の送信/応答処理はTeams本体のReact実装にそのまま任せたいので、
+// 対応するIDの「本物の(画面には出していないだけの)要素」に対して
+// 実際の操作を代理で行う。
+ipcRenderer.on('notification-action', (event, action) => {
+  const { id, actionId, type, value } = action || {};
+  const el = notificationActionTargets.get(id)?.get(actionId)
+    || submenuActionTargets.get(id)?.get(actionId);
+  if (!el || !el.isConnected) return;
+
+  try {
+    if (type === 'click') {
+      // "..."(その他の操作)や絵文字リアクションなどは、クリック(または
+      // ホバー)すると Fluent UI のメニュー/ピッカーがTeams本体側のDOM
+      // (wrapperの外、document.body直下など)にポータルとして新規描画される。
+      // これらは開くトリガーがhoverのみの実装もあるため、click前に
+      // 疑似ホバーイベントも送っておく(通常のクリックで開く実装には無害)。
+      const hoverOpts = { bubbles: true, cancelable: true, view: window };
+      el.dispatchEvent(new MouseEvent('mouseenter', hoverOpts));
+      el.dispatchEvent(new MouseEvent('mouseover', hoverOpts));
+
+      const POPUP_SELECTOR = '[role="menu"], [role="dialog"], [role="listbox"], [role="tooltip"], [class*="allout"]';
+      const before = new Set(document.querySelectorAll(POPUP_SELECTOR));
+
+      el.click();
+
+      setTimeout(async () => {
+        const after = Array.from(document.querySelectorAll(POPUP_SELECTOR));
+        const newPopup = after.find((candidate) => !before.has(candidate));
+        if (!newPopup) return;
+
+        // 小さいメニュー/ピッカー程度であれば通知ウィンドウ内に複製して
+        // 表示を試みる。複製に失敗した場合はTeams本体を前面に出す
+        // フォールバックへ回す。
+        try {
+          const submenuPayload = await extractPopupPayload(newPopup);
+          submenuActionTargets.set(id, submenuPayload.actionTargets);
+          ipcRenderer.send('notification-submenu', { id, html: submenuPayload.html });
+        } catch (err) {
+          ipcRenderer.send('notification-action-opened-popup', id);
+        }
+      }, 120);
+    } else if (type === 'submit-text') {
+      setNativeValue(el, value ?? '');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const wrapperRoot = trackedWrappers.get(id);
+      const sendButton = findAssociatedSendButton(el, wrapperRoot);
+      if (sendButton) {
+        sendButton.click();
+      } else {
+        // 送信ボタンが特定できない場合はEnterキー押下をシミュレートする
+        const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true };
+        el.dispatchEvent(new KeyboardEvent('keydown', opts));
+        el.dispatchEvent(new KeyboardEvent('keyup', opts));
+      }
+    }
+  } catch (err) {
+    console.error('[teams-pwa-wrapper] 通知からの操作の反映に失敗しました', err);
+  }
+});
+
+// 分離ウィンドウがクリックされた/アクション実行後などで閉じられた場合
+// (main.jsの'closed'イベント経由で送られてくる)、元のwrapperがまだ
+// DOM上に残っていても、もう追跡・疑似ホバーを続ける必要はないので掃除する。
+ipcRenderer.on('notification-window-closed', (event, id) => {
+  const interval = trackedHoverIntervals.get(id);
+  if (interval) clearInterval(interval);
+  trackedHoverIntervals.delete(id);
+  trackedWrappers.delete(id);
+  notificationActionTargets.delete(id);
+  submenuActionTargets.delete(id);
+});
+
 contextBridge.exposeInMainWorld('teamsLinuxBridge', {
   // 現状は公開APIなし(preload内で完結)
 });
+
+// Teams本体のトースト自動消去は「実マウスがトースト上に乗っているか」で
+// 一時停止される作りになっている。別ウィンドウ側で操作している間、
+// 本物の(隠している)トースト要素には物理カーソルが乗らないため、
+// 何もしないとTeams側の自動消去タイマーがそのまま進んでしまう。
+// これを防ぐため、捕捉した瞬間から「ホバーされている」状態を
+// 合成イベントで本物の要素へ送り続け、自動消去を止める。
+function simulateHoverStart(el) {
+  const opts = { bubbles: true, cancelable: true, view: window };
+  const fire = () => {
+    el.dispatchEvent(new MouseEvent('mouseover', opts));
+    el.dispatchEvent(new MouseEvent('mousemove', opts));
+    try {
+      el.dispatchEvent(new PointerEvent('pointerover', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+      el.dispatchEvent(new PointerEvent('pointermove', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+    } catch (err) {}
+  };
+  el.dispatchEvent(new MouseEvent('mouseenter', opts));
+  try {
+    el.dispatchEvent(new PointerEvent('pointerenter', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+  } catch (err) {}
+  fire();
+  // タイマーのリセットが継続的なmousemove前提の実装の場合にも対応できるよう、
+  // 追跡中は定期的に送り続ける
+  return setInterval(fire, 2000);
+}

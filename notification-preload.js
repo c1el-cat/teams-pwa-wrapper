@@ -42,6 +42,14 @@ contextBridge.exposeInMainWorld('notificationBridge', {
       });
     });
   },
+  // 「…」メニューや絵文字リアクションピッカーなど、後から複製されて
+  // 届くポップアップのHTML。本体と同じくここでもサニタイズしてから渡す。
+  onSubmenu: (callback) => {
+    ipcRenderer.on('notification-submenu', (event, payload) => {
+      callback(sanitizeHtml(payload?.html));
+    });
+  },
   notifyClicked: () => ipcRenderer.send('notification-window-clicked'),
-  reportSize: (id, height) => ipcRenderer.send(`notification-content-size:${id}`, { height })
+  reportSize: (id, height) => ipcRenderer.send(`notification-content-size:${id}`, { height }),
+  sendAction: (id, actionId, type, value) => ipcRenderer.send('notification-action', { id, actionId, type, value })
 });
