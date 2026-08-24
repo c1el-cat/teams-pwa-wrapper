@@ -125,17 +125,12 @@ function showNotificationWindow(payload) {
     width: targetWidth,
     height: NOTIF_MIN_HEIGHT,
     frame: false,
-    transparent: false,
-    backgroundColor: '#2b2b2b',
+    transparent: true,
     alwaysOnTop: true,
     skipTaskbar: true,
     resizable: false,
-    // クイック返信欄への文字入力等を受け付けるにはフォーカス可能である必要がある。
-    // ただし表示された瞬間に他アプリの操作を奪うのは避けたいので、
-    // 初期表示はshowInactive()で行い、実際にクリックされた時だけOSが
-    // 自然にフォーカスを移す形にする。
     focusable: true,
-    show: false, // 実サイズが確定してから表示する
+    show: false,
     webPreferences: {
       preload: path.join(__dirname, 'notification-preload.js'),
       contextIsolation: true,
