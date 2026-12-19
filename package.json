@@ -9,9 +9,7 @@
     "start": "electron .",
     "dist": "electron-builder --linux deb",
     "start:passkey": "node passkey.js",
-    "test": "electron test/popout.js",
-    "start:offscreen": "electron . --teams-offscreen",
-    "test:offscreen": "electron test/offscreen.js"
+    "test": "electron test/offscreen.js"
   },
   "build": {
     "appId": "net.c1el-cat.teams_pwa_wrapper",
@@ -28,9 +26,6 @@
       "presence.js",
       "passkey.js",
       "webauthn.js",
-      "preload.js",
-      "notification-preload.js",
-      "notification.html",
       "offscreen/**/*"
     ]
   },

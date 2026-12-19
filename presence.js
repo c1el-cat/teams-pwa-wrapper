@@ -105,7 +105,7 @@ async function selectPresence(index, names) {
   }
 }
 
-module.exports = (getWindow, dialog, getReader) => {
+module.exports = (getWindow, dialog) => {
   const names = [
     ['連絡可能', 'available'], ['取り込み中', 'busy'],
     ['応答不可', 'do not disturb'], ['一時退席中', 'すぐに戻ります', 'be right back'],
@@ -127,7 +127,7 @@ module.exports = (getWindow, dialog, getReader) => {
     if (pending || reading) return;
     reading = true;
     try {
-      const win = getReader();
+      const win = getWindow();
       const state = win && !win.isDestroyed() && !win.webContents.isLoadingMainFrame()
         ? await win.webContents.executeJavaScript(`(${selectPresence})(-1, ${JSON.stringify(names)})`) : -1;
       current = Number.isInteger(state) ? state : -1;
@@ -144,7 +144,9 @@ module.exports = (getWindow, dialog, getReader) => {
     pending = true;
     let stage = '通知用ウィンドウへの接続';
     try {
-      const wc = (await getWindow()).webContents;
+      const win = getWindow();
+      if (!win || win.isDestroyed()) throw new Error('Notification renderer unavailable');
+      const wc = win.webContents;
       stage = await wc.executeJavaScript(`(${selectPresence})(${index}, ${JSON.stringify(names)})`);
       if (stage === true) return;
     } catch (error) {
