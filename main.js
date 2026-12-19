@@ -1,7 +1,20 @@
-const { app, BrowserWindow, ipcMain, shell, screen, Menu, session } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, screen, Menu, session, dialog } = require('electron');
 const path = require('path');
 
+const useOffscreen = process.argv.includes('--teams-offscreen');
 let mainWindow;
+// Both rendering modes share one profile. A second process would open its
+// own notifications and contend for the same Chromium storage.
+if (!app.requestSingleInstanceLock()) {
+  app.exit(0);
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
+}
 const notificationWindows = [];
 
 const NOTIF_WIDTH_FALLBACK = 340; // 実測幅が取れなかった時のデフォルト
@@ -17,43 +30,36 @@ const NOTIF_MARGIN = 12;
 const NOTIF_FALLBACK_CLOSE_MS = 5 * 60 * 1000; // 5分
 const NOTIF_SIZE_FALLBACK_MS = 800; // レンダラーからの高さ報告が来なかった時の保険
 
-// File / Edit / View などのデフォルトメニューバーを非表示にする
-// Menu.setApplicationMenu(null);
+function installMacMenu() {
+  const menu = Menu.buildFromTemplate([
+    { role: 'appMenu' },
+    { label: 'Teams', submenu: [{
+      label: 'パスキーで開く（別ブラウザ）',
+      click() {
+        try {
+          require('./passkey')();
+        } catch (error) {
+          dialog.showErrorBox('Teams', error.message);
+        }
+      }
+    }] },
+    { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' }
+  ]);
+  Menu.setApplicationMenu(menu);
+}
 
 function createWindow() {
-  // OS標準の通知(Web Notification API経由)は独自の通知ウィンドウと重複するため、
-  // このパーティションでは notifications パーミッションを常に拒否し、
-  // Chromium/Electronがnative OS通知を出さないようにする。
-  // (Teams本体のJSには一切手を加えないので、preload.jsのDOM監視ベースの
-  //  独自通知には影響しない)
-  const teamsSession = session.fromPartition('persist:teams');
-
-  teamsSession.setPermissionCheckHandler((webContents, permission) => {
-    if (permission === 'notifications') return false;
-    return true;
-  });
-
-  teamsSession.setPermissionRequestHandler((webContents, permission, callback) => {
-    if (permission === 'notifications') return callback(false);
-    callback(true);
-  });
-
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
     autoHideMenuBar: true,
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: path.join(__dirname, useOffscreen ? 'offscreen/owner.js' : 'preload.js'),
+      backgroundThrottling: false,
       contextIsolation: true,
       nodeIntegration: false,
       // セッション(ログイン状態)を永続化するための専用パーティション
-      partition: 'persist:teams',
-      // ウィンドウが最小化/非表示になるとChromiumはrequestAnimationFrameや
-      // タイマーを大きくスロットリングする(rAFは非表示中はほぼ発火しなくなる)。
-      // preload.js の通知検知処理(waitForEntranceSettle内のnextAnimationFrame等)
-      // はこれに依存しているため、falseにしてスロットリングを無効化しないと
-      // 最小化中は通知の取得処理そのものが止まってしまう。
-      backgroundThrottling: false
+      partition: 'persist:teams'
     }
   });
 
@@ -64,6 +70,8 @@ function createWindow() {
     .replace(/\sElectron\/[\d.]+/, '') + ' Edg/120.0.0.0';
   mainWindow.webContents.setUserAgent(ua);
 
+  require('./offscreen/zoom')(mainWindow.webContents);
+  if (useOffscreen) require('./offscreen/controller')(mainWindow, ua);
   mainWindow.loadURL('https://teams.microsoft.com/v2/');
 
 
@@ -74,7 +82,29 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  const { configureTouchId, installAccountPicker } = require('./webauthn');
+  if (process.platform === 'darwin') {
+    // macOS のパスキー選択は、端末専用 Touch ID の権限とは別に設定する。
+    try {
+      app.configureWebAuthn({ platformPasskeys: true });
+      console.info('[WebAuthn] macOS のパスキー認証を設定しました');
+    } catch (error) {
+      console.error('[WebAuthn] macOS のパスキー設定に失敗しました', error.message);
+    }
+    configureTouchId(app);
+  }
+  const teamsSession = session.fromPartition('persist:teams');
+  installAccountPicker(teamsSession, dialog);
+
+  // 分離通知との二重表示を防ぐ。
+  const allow = (contents, permission) => permission !== 'notifications' &&
+    (!useOffscreen || (mainWindow && !mainWindow.isDestroyed() && contents === mainWindow.webContents));
+  teamsSession.setPermissionCheckHandler(allow);
+  teamsSession.setPermissionRequestHandler((contents, permission, callback) => callback(!!allow(contents, permission)));
+  if (process.platform === 'darwin') installMacMenu();
+  createWindow();
+});
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
@@ -83,13 +113,6 @@ app.on('window-all-closed', () => {
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow();
 });
-
-// --- 通知の分離ウィンドウ表示 ---
-//
-// Teams Webは「見ていない会話」からのメッセージをWeb Notification API
-// (new Notification(...))経由でOS通知として出す。preload.js側でこの
-// コンストラクタをフックし、本物のOS通知は出さずにここへtitle/body/iconだけを
-// 転送してもらい、独自の分離ウィンドウとして描画する。
 
 function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max);
@@ -139,16 +162,14 @@ function showNotificationWindow(payload) {
   });
 
   notifWin.__id = payload.id;
+  notifWin.__pendingPayload = payload;
   notificationWindows.push(notifWin);
 
   notifWin.loadFile(path.join(__dirname, 'notification.html'));
 
   notifWin.webContents.once('did-finish-load', () => {
-    notifWin.webContents.send('notification-payload', {
-      id: payload.id,
-      title: payload.title,
-      html: payload.html
-    });
+    notifWin.webContents.send('notification-payload', notifWin.__pendingPayload);
+    delete notifWin.__pendingPayload;
   });
 
   let revealed = false;
@@ -225,13 +246,20 @@ function closeNotificationById(id) {
   if (win && !win.isDestroyed()) win.close();
 }
 
+ipcMain.on('notification-hover', (event, hovered) => {
+  const win = notificationWindows.find(w => !w.isDestroyed() && w.webContents === event.sender);
+  if (win && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('notification-hover', { id: win.__id, hovered });
+  }
+});
+
 ipcMain.on('notification-window-clicked', (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (win && win.__onClickHandler) win.__onClickHandler();
 });
 
 ipcMain.on('notification-detected', (event, payload) => {
-  console.log('[notification-detected]', payload.id, payload.title);
+  console.log('[notification-detected]', payload.id);
   showNotificationWindow(payload);
 });
 
@@ -269,22 +297,6 @@ ipcMain.on('notification-action-hover', (event, payload) => {
   }
 });
 
-// リアクション送信確認の演出など、role属性を持たないポップアップの複製を
-// 該当する通知ウィンドウへ中継する。
-ipcMain.on('notification-overlay', (event, { id, html }) => {
-  const win = notificationWindows.find((w) => w.__id === id);
-  if (win && !win.isDestroyed()) {
-    win.webContents.send('notification-overlay', { html });
-  }
-});
-
-ipcMain.on('notification-overlay-clear', (event, { id }) => {
-  const win = notificationWindows.find((w) => w.__id === id);
-  if (win && !win.isDestroyed()) {
-    win.webContents.send('notification-overlay-clear');
-  }
-});
-
 // リアクションボタン等のホバーで取得したツールチップの複製を、
 // 該当する通知ウィンドウへ中継する。
 ipcMain.on('notification-tooltip', (event, { id, actionId, html }) => {
@@ -301,12 +313,20 @@ ipcMain.on('notification-tooltip-clear', (event, { id, actionId }) => {
   }
 });
 
+ipcMain.on('notification-update', (event, payload) => {
+  if (event.sender !== mainWindow?.webContents) return;
+  const win = notificationWindows.find(w => w.__id === payload.id);
+  if (!win || win.isDestroyed()) return;
+  if (win.__pendingPayload) win.__pendingPayload = payload;
+  else win.webContents.send('notification-payload', payload);
+});
+
 // 「…」メニューや絵文字リアクションピッカーなど、複製に成功したポップアップの
 // HTMLを、対応する通知ウィンドウへ中継して表示させる。
-ipcMain.on('notification-submenu', (event, { id, html }) => {
+ipcMain.on('notification-submenu', (event, { id, html, offset }) => {
   const win = notificationWindows.find((w) => w.__id === id);
   if (win && !win.isDestroyed()) {
-    win.webContents.send('notification-submenu', { html });
+    win.webContents.send('notification-submenu', { html, offset });
   }
 });
 

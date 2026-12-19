@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>
+  body { margin:0; overflow:hidden; background: transparent; }
+  canvas { position:absolute; }
+  #ime {
+    position:absolute; z-index:1; pointer-events:none; opacity:0;
+    resize:none; box-sizing:border-box; padding:2px 4px; border:0;
+    outline:none; font:14px system-ui; color-scheme:light dark;
+  }
+  #ime.composing { opacity:1; }
+</style>
+<body><textarea id="ime" aria-label="通知への返信" spellcheck="false" autocomplete="off" tabindex="-1" hidden></textarea></body>

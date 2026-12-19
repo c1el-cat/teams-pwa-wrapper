@@ -46,18 +46,8 @@ contextBridge.exposeInMainWorld('notificationBridge', {
   // 届くポップアップのHTML。本体と同じくここでもサニタイズしてから渡す。
   onSubmenu: (callback) => {
     ipcRenderer.on('notification-submenu', (event, payload) => {
-      callback(sanitizeHtml(payload?.html));
+      callback(sanitizeHtml(payload?.html), payload?.offset);
     });
-  },
-  // リアクション送信確認の演出など、role属性を持たないオーバーレイの複製。
-  // 本体と同じくここでもサニタイズしてから渡す。
-  onOverlay: (callback) => {
-    ipcRenderer.on('notification-overlay', (event, payload) => {
-      callback(sanitizeHtml(payload?.html));
-    });
-  },
-  onOverlayClear: (callback) => {
-    ipcRenderer.on('notification-overlay-clear', () => callback());
   },
   // リアクションボタン等をホバーした時に出るツールチップの複製。
   onTooltip: (callback) => {
@@ -70,8 +60,9 @@ contextBridge.exposeInMainWorld('notificationBridge', {
       callback(payload?.actionId);
     });
   },
+  setHovered: hovered => ipcRenderer.send('notification-hover', hovered),
   notifyClicked: () => ipcRenderer.send('notification-window-clicked'),
   reportSize: (id, height) => ipcRenderer.send(`notification-content-size:${id}`, { height }),
   sendAction: (id, actionId, type, value) => ipcRenderer.send('notification-action', { id, actionId, type, value }),
-  hoverAction: (id, actionId, hovering) => ipcRenderer.send('notification-action-hover', { id, actionId, hovering })
+  hoverAction: (id, actionId) => ipcRenderer.send('notification-action-hover', { id, actionId })
 });

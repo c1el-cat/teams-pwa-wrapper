@@ -6,20 +6,35 @@
   "author": "Yuki Kimura <yuk1@c1el-cat.net>",
   "homepage": "https://c1el-cat.net",
   "scripts": {
-    "start": "electron . --no-sandbox",
-    "dist": "electron-builder --linux deb"
+    "start": "electron .",
+    "dist": "electron-builder --linux deb",
+    "start:passkey": "node passkey.js",
+    "test": "electron test/popout.js",
+    "start:offscreen": "electron . --teams-offscreen",
+    "test:offscreen": "electron test/offscreen.js"
   },
   "build": {
     "appId": "net.c1el-cat.teams_pwa_wrapper",
     "productName": "Teams-PWA-Wrapper",
     "linux": {
-      "target": ["deb"],
+      "target": [
+        "deb"
+      ],
       "category": "Network",
       "maintainer": "Yuki Kimura <yuk1@c1el-cat.net>"
-    }
+    },
+    "files": [
+      "main.js",
+      "passkey.js",
+      "webauthn.js",
+      "preload.js",
+      "notification-preload.js",
+      "notification.html",
+      "offscreen/**/*"
+    ]
   },
   "devDependencies": {
-    "electron": "^31.0.0",
+    "electron": "^45.8.2",
     "electron-builder": "^24.13.3"
   }
 }

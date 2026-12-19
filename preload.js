@@ -1,21 +1,6 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 /*
- * ===== フォーカス/可視性の偽装について =====
- *
- * Teams Webは document.hasFocus() / document.visibilityState や
- * window の focus/blur イベントを見て「ユーザーは既にアプリを見ている」と
- * 判断すると、in-appトースト通知の生成自体を止めてしまう(一度通知を
- * クリックしてTeams本体にフォーカスを戻すと、以後トーストの元DOM要素
- * (notification-wrapper)自体が全く作られなくなる)。
- *
- * これを防ぐための偽装は、CSP(Content-Security-Policy)の影響を受けない
- * よう main.js 側で webContents.executeJavaScript() を使って行っている。
- * (このファイル内で <script> タグを注入する方式は、teams.microsoft.com の
- *  CSPによりブロックされ、エラーも出ないまま無効化されてしまうため使わない)
- */
-
-/*
  * ===== 通知(notification-wrapper)の監視 =====
  *
  * 調査の結果、Teams Webの通知トーストは以下の構造で描画されることが分かった:
@@ -108,22 +93,17 @@ const SKIP_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'link', 'noscr
 // 後で通知ウィンドウ側でクリック/Enterが起きたら、このIDを手掛かりに
 // 元要素へ実際の操作(click()や値のセット+送信)を代理で行うことで、
 // 「見た目はクローンだが、操作結果はTeams本体にそのまま反映される」を実現する。
-const INTERACTIVE_SELECTOR = 'button, [role="button"], input, textarea, [contenteditable="true"], [role="textbox"]';
+const INTERACTIVE_SELECTOR = 'button, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="gridcell"][tabindex], input, textarea, [contenteditable="true"], [role="textbox"]';
 
 function tagInteractiveElement(sourceEl, clone, ctx) {
   if (!sourceEl.matches?.(INTERACTIVE_SELECTOR)) return;
-  const actionId = `${ctx.actionPrefix || 'a'}${ctx.actionCounter++}`;
+  const actionId = ctx.actionPrefix + nodeKey(sourceEl);
   clone.setAttribute('data-notif-action-id', actionId);
   ctx.actionTargets.set(actionId, sourceEl);
 
-  // ホバー時だけ操作可能になるボタン(クイック返信送信/通話応答など)は、
-  // 非ホバー状態でキャプチャすると pointer-events:none や opacity:0 が
-  // 焼き込まれ、見た目はあってもクリックが素通りしてしまう。
-  // 通知ウィンドウでは常に「操作可能な状態」として扱いたいので、
-  // 対象要素自身には明示的にクリック可能な状態を強制する。
-  clone.style.setProperty('pointer-events', 'auto', 'important');
-  if (parseFloat(getComputedStyle(clone).opacity || '1') === 0) {
-    clone.style.setProperty('opacity', '1', 'important');
+  // 非表示にした通知領域から継承した pointer-events だけを補正する。
+  if (sourceEl.closest(NOTIFICATION_AREA_HIDE_SELECTOR)) {
+    clone.style.setProperty('pointer-events', 'auto', 'important');
   }
 }
 
@@ -198,7 +178,7 @@ function capturePseudoElements(sourceEl, clone, ctx) {
     const content = style.content;
     if (!content || content === 'none' || content === 'normal') continue;
 
-    const marker = `data-pseudo-${ctx.counter++}`;
+    const marker = `data-pseudo-${ctx.actionPrefix}${ctx.counter++}`;
     clone.setAttribute(marker, '');
 
     // ここも同様にcssTextへ頼らず、プロパティを1つずつ組み立てる
@@ -217,10 +197,20 @@ function capturePseudoElements(sourceEl, clone, ctx) {
 // 要素ツリーを複製しつつ、各要素の getComputedStyle() の値をそのまま
 // inline styleとして焼き込む。これにより外部スタイルシートに依存せず、
 // 元の見た目(色・余白・フォント・角丸・影など)を別ウィンドウでも再現できる。
+const nodeKeys = new WeakMap();
+let nextKey = 0;
+function nodeKey(node) {
+  if (!nodeKeys.has(node)) nodeKeys.set(node, String(++nextKey));
+  return nodeKeys.get(node);
+}
+
 function cloneWithComputedStyle(sourceEl, isRoot, ctx) {
   const clone = sourceEl.cloneNode(false); // 属性はコピーされるがstyleは後で上書きする
   const computed = window.getComputedStyle(sourceEl);
   bakeComputedStyle(computed, clone.style);
+  // 取得した途中フレームに複製先で再度トランジションをかけない。
+  clone.style.transition = 'none';
+  clone.style.animation = 'none';
 
   if (isRoot) {
     for (const [prop, value] of Object.entries(ROOT_STYLE_OVERRIDES)) {
@@ -230,6 +220,8 @@ function cloneWithComputedStyle(sourceEl, isRoot, ctx) {
 
   capturePseudoElements(sourceEl, clone, ctx);
   sanitizeClonedAttributes(clone);
+  clone.removeAttribute('data-notif-action-id');
+  clone.setAttribute('data-mirror-key', nodeKey(sourceEl));
   tagInteractiveElement(sourceEl, clone, ctx);
 
   for (const child of Array.from(sourceEl.childNodes)) {
@@ -373,41 +365,9 @@ async function inlineBlobImages(clone) {
   }
 }
 
-async function extractNotificationPayload(wrapper) {
-  const title = extractTitle(wrapper);
-  const ctx = { counter: 0, rules: [], actionCounter: 0, actionPrefix: 'a', actionTargets: new Map() };
-  const styledClone = cloneWithComputedStyle(wrapper, true, ctx);
-  const symbolDefs = collectUsedSymbolDefs(styledClone);
-
-  await inlineBlobImages(styledClone);
-
-  const pseudoStyleTag = ctx.rules.length ? `<style>${ctx.rules.join('\n')}</style>` : '';
-  const defsMarkup = symbolDefs.length
-    ? `<svg style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true"><defs>${symbolDefs.map((d) => d.outerHTML).join('')}</defs></svg>`
-    : '';
-
-  // 実測幅をそのままウィンドウサイズへ反映するため、
-  // wrapper自身のレンダリング幅(border含む)を計測して渡す。
-  const width = Math.ceil(wrapper.getBoundingClientRect().width);
-
-  return {
-    id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    width,
-    html: `${pseudoStyleTag}${defsMarkup}${styledClone.outerHTML}`,
-    // actionTargetsはDOM要素そのものを値に持つMapなのでIPCでは送れない
-    // (structured cloneできない)。preload.js内部だけで保持して使う。
-    actionTargets: ctx.actionTargets
-  };
-}
-
-// 「…」その他の操作メニューや、絵文字リアクションピッカーなど、
-// クリック/ホバーで新たにポータル表示されるポップアップ要素を複製する。
-// wrapper本体と同じ「computed styleを焼き込み、操作可能要素にはIDを振る」
-// 処理を再利用しつつ、actionIdの名前空間だけ 's' プレフィックスで
-// 通知本体側('a'プレフィックス)と衝突しないよう分離する。
-async function extractPopupPayload(popupEl) {
-  const ctx = { counter: 0, rules: [], actionCounter: 0, actionPrefix: 's', actionTargets: new Map() };
-  const styledClone = cloneWithComputedStyle(popupEl, true, ctx);
+async function snapshot(root, actionPrefix) {
+  const ctx = { counter: 0, rules: [], actionPrefix, actionTargets: new Map() };
+  const styledClone = cloneWithComputedStyle(root, true, ctx);
   const symbolDefs = collectUsedSymbolDefs(styledClone);
 
   await inlineBlobImages(styledClone);
@@ -423,108 +383,46 @@ async function extractPopupPayload(popupEl) {
   };
 }
 
-// ===== リアクション送信確認オーバーレイなど、role属性を持たない
-//       「演出用」ポップアップの検知 =====
-//
-// 「…」メニューや絵文字ピッカーはrole="menu"等のARIA属性を持つため
-// POPUP_SELECTORで拾えるが、リアクション送信後に大きな絵文字が表示されて
-// 消えていくような「送信確認の演出」は、意味的な役割(ARIA role)を
-// 持たないただのdivであることが多く、POPUP_SELECTORでは検知できない。
-// そのため、こちらは「クリック直後のごく短い時間にトースト領域や
-// document.body直下へ新規に追加された要素」を演出用オーバーレイの候補として
-// 別途監視する。既存のnotification-wrapper自体やその子孫の変化(通常の
-// 中身更新)は対象から除外する。
-const OVERLAY_WATCH_MS = 2000;
-
-function isPartOfExistingWrapper(node) {
-  if (typeof node.closest === 'function' && node.closest(NOTIFICATION_WRAPPER_SELECTOR)) return true;
-  if (typeof node.querySelector === 'function' && node.querySelector(NOTIFICATION_WRAPPER_SELECTOR)) return true;
-  return false;
-}
-
-// 新規追加された要素が「演出用オーバーレイ」候補として妥当かどうかの
-// ごく簡単なフィルタ。画像/絵文字/テキストを何も持たない要素(計測用の
-// ダミーやスクリーンリーダー専用要素など)は除外する。
-function looksLikeOverlayCandidate(node) {
-  if (node.nodeType !== Node.ELEMENT_NODE) return false;
-  if (node.matches?.(NOTIFICATION_WRAPPER_SELECTOR)) return false;
-  if (isPartOfExistingWrapper(node)) return false;
-  const hasVisualContent = !!(node.textContent?.trim() || node.querySelector?.('img, svg'));
-  return hasVisualContent;
-}
-
-function watchForEphemeralOverlay(notifId) {
-  const watchRoots = [document.body];
-  const notifArea = document.querySelector(NOTIFICATION_AREA_HIDE_SELECTOR);
-  if (notifArea) watchRoots.push(notifArea);
-
-  const before = new Set();
-  for (const root of watchRoots) {
-    for (const child of root.children) before.add(child);
+// 変更をまとめ、画像の変換中に次の更新が来ても同時に複製しない。
+function follow(node, prefix, publish) {
+  let stopped = false, busy = false, dirty = false, timer;
+  let lastHtml;
+  function schedule() {
+    dirty = true;
+    if (!stopped && !busy && !timer) timer = setTimeout(render, 32);
   }
-
-  let done = false;
-  const observer = new MutationObserver(() => {
-    if (done) return;
-    for (const root of watchRoots) {
-      for (const node of root.children) {
-        if (before.has(node)) continue;
-        if (!looksLikeOverlayCandidate(node)) continue;
-
-        done = true;
-        observer.disconnect();
-        captureAndForwardOverlay(notifId, node);
-        return;
+  async function render() {
+    timer = null;
+    if (stopped || !node.isConnected) return;
+    busy = true;
+    dirty = false;
+    try {
+      const result = await snapshot(node, prefix);
+      if (stopped || !node.isConnected) return;
+      if (result.html !== lastHtml) {
+        publish(result);
+        lastHtml = result.html;
       }
+    } catch (error) {
+      console.warn('通知の同期に失敗しました', error);
+    } finally {
+      busy = false;
+      if (!stopped && node.isConnected && (dirty || node.getAnimations({ subtree: true }).some(a =>
+          a.playState === 'running' && Number.isFinite(a.effect?.getComputedTiming().endTime)))) schedule();
     }
-  });
-
-  observer.observe(document.body, { childList: true, subtree: true });
-  setTimeout(() => {
-    if (!done) observer.disconnect();
-  }, OVERLAY_WATCH_MS);
-}
-
-async function captureAndForwardOverlay(notifId, sourceEl) {
-  try {
-    const ctx = { counter: 0, rules: [], actionCounter: 0, actionPrefix: 'o', actionTargets: new Map() };
-    const styledClone = cloneWithComputedStyle(sourceEl, true, ctx);
-    const symbolDefs = collectUsedSymbolDefs(styledClone);
-    await inlineBlobImages(styledClone);
-
-    const pseudoStyleTag = ctx.rules.length ? `<style>${ctx.rules.join('\n')}</style>` : '';
-    const defsMarkup = symbolDefs.length
-      ? `<svg style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true"><defs>${symbolDefs.map((d) => d.outerHTML).join('')}</defs></svg>`
-      : '';
-
-    ipcRenderer.send('notification-overlay', {
-      id: notifId,
-      html: `${pseudoStyleTag}${defsMarkup}${styledClone.outerHTML}`
-    });
-
-    // 元の演出要素がDOMから消えたら、通知ウィンドウ側の複製も合わせて消す。
-    // 検知できなかった場合の保険として固定時間の上限も設ける
-    // (通知ウィンドウ側でもCSSアニメーション終了時に自動で消すため、
-    //  これはあくまで保険)。
-    const removalObserver = new MutationObserver(() => {
-      if (!sourceEl.isConnected) {
-        removalObserver.disconnect();
-        ipcRenderer.send('notification-overlay-clear', { id: notifId });
-      }
-    });
-    removalObserver.observe(document.body, { childList: true, subtree: true });
-    setTimeout(() => {
-      removalObserver.disconnect();
-      ipcRenderer.send('notification-overlay-clear', { id: notifId });
-    }, 4000);
-  } catch (err) {
-    console.error('[teams-pwa-wrapper] 演出用オーバーレイの複製に失敗しました', err);
   }
+  const observer = new MutationObserver(schedule);
+  observer.observe(node, { subtree: true, attributes: true, childList: true, characterData: true });
+  const events = ['transitionrun', 'transitionend', 'animationstart', 'animationend', 'load'];
+  for (const event of events) node.addEventListener(event, schedule, true);
+  schedule();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    observer.disconnect();
+    for (const event of events) node.removeEventListener(event, schedule, true);
+  };
 }
-
-// NOTE: 以前はaddedNodesの中からwrapperを探すのにこの関数を使っていたが、
-// 検知方式を「毎回全件スキャン+署名diff」に変えたため不要になった
-// (querySelectorAllで直接 NOTIFICATION_WRAPPER_SELECTOR を探しに行く)。
 
 // トースト出現時のスライドイン/フェードインアニメーションや、
 // アイコンのバリアント切り替え(hover/regular⇔filledなど)が完了する前に
@@ -585,80 +483,33 @@ async function waitForEntranceSettle(el) {
   await new Promise((resolve) => setTimeout(resolve, CAPTURE_SETTLE_MAX_MS));
 }
 
-// 通知は必ずしも「毎回まっさらなDOM要素として追加される」とは限らない。
-// Teams側が同じトースト用の要素(スロット)を使い回し、中身
-// (aria-labelledbyが指すテキストなど)だけを差し替えているだけの場合、
-// addedNodesだけを見ていると2件目以降を永遠に検知できない
-// (最初の1件だけ捕まえて、それ以降はずっと来ないように見えてしまう)。
-//
-// これを避けるため、DOM要素の同一性ではなく「中身の見た目」を通知の
-// 識別子として扱う。mutationが起きるたびに、その時点でページ上に
-// 存在する全てのnotification-wrapper要素を見直し、前回把握していた
-// 中身と違っていれば(同じDOM要素が使い回されていても)新しい通知として
-// 処理する。
-const lastSeenSignature = new WeakMap(); // wrapper要素 -> 直近処理した内容の署名
-const processedSignatures = new Set();   // 処理済みの署名(要素が使い回された場合の二重処理防止)
-const MAX_TRACKED_SIGNATURES = 200;
-
-function getWrapperSignature(wrapper) {
-  const idPart = wrapper.getAttribute('aria-labelledby') || '';
-  const textPart = (wrapper.textContent || '').trim().slice(0, 200);
-  return `${idPart}||${textPart}`;
-}
-
+// 1つの通知 DOM には1つのウィンドウを割り当て、内容変更では作り直さない。
+const seenWrappers = new WeakSet();
+const stopWrappers = new Map();
 function scanForNewOrChangedWrappers() {
-  const wrappers = document.querySelectorAll(NOTIFICATION_WRAPPER_SELECTOR);
-  for (const wrapper of wrappers) {
-    const signature = getWrapperSignature(wrapper);
-    if (!signature.replace(/\|\|$/, '')) continue; // 中身が空の一瞬の状態はスキップ
-
-    if (lastSeenSignature.get(wrapper) === signature) continue; // この要素については処理済み
-    lastSeenSignature.set(wrapper, signature);
-
-    if (processedSignatures.has(signature)) continue; // 同じ中身を既に処理済み(重複防止)
-    processedSignatures.add(signature);
-    if (processedSignatures.size > MAX_TRACKED_SIGNATURES) {
-      processedSignatures.delete(processedSignatures.values().next().value);
-    }
-
+  for (const wrapper of document.querySelectorAll(NOTIFICATION_WRAPPER_SELECTOR)) {
+    if (seenWrappers.has(wrapper) || !wrapper.textContent.trim()) continue;
+    seenWrappers.add(wrapper);
     handleDetectedWrapper(wrapper);
   }
 }
 
 async function handleDetectedWrapper(wrapper) {
-  console.log('[teams-pwa-wrapper] 通知要素を検知しました');
   await waitForEntranceSettle(wrapper);
-
   if (!wrapper.isConnected) {
-    // ここに来る = 捕捉前に本物のトーストが消えてしまい、
-    // 通知を1件取りこぼした。サイレントに握りつぶさずログに残す。
-    console.warn('[teams-pwa-wrapper] 通知要素が捕捉前に消えたため取りこぼしました');
+    seenWrappers.delete(wrapper);
     return;
   }
-
-  try {
-    const payload = await extractNotificationPayload(wrapper);
-    if (payload.html) {
-      trackedWrappers.set(payload.id, wrapper);
-      notificationActionTargets.set(payload.id, payload.actionTargets);
-      // 疑似ホバーはここでは開始しない。ユーザーが実際に通知ウィンドウへ
-      // マウスを乗せている間だけ 'notification-hover' 経由で開始/停止する
-      // (下の ipcRenderer.on('notification-hover', ...) を参照)。
-      // こうしないと、誰も見ていない間もTeams本体の自動消去タイマーが
-      // 永久に止まったままになり、通知が消えなくなってしまう。
-      // actionTargetsはDOM要素参照を含むためIPCで送れない。
-      // シリアライズ可能なフィールドだけを転送する。
-      ipcRenderer.send('notification-detected', {
-        id: payload.id,
-        width: payload.width,
-        html: payload.html
-      });
-    } else {
-      console.warn('[teams-pwa-wrapper] 通知の抽出結果が空でした(html未取得)');
-    }
-  } catch (err) {
-    console.error('[teams-pwa-wrapper] 通知の抽出に失敗しました', err);
-  }
+  const id = `notif-${nodeKey(wrapper)}-${Date.now()}`;
+  trackedWrappers.set(id, wrapper);
+  let first = true;
+  stopWrappers.set(id, follow(wrapper, 'a', ({ html, actionTargets }) => {
+    notificationActionTargets.set(id, actionTargets);
+    ipcRenderer.send(first ? 'notification-detected' : 'notification-update', {
+      id, html, width: Math.ceil(wrapper.getBoundingClientRect().width)
+    });
+    first = false;
+  }));
 }
 
 // id -> 元のwrapper要素。通知ウィンドウを表示している間、この要素が
@@ -684,15 +535,26 @@ const trackedHoverIntervals = new Map();
 // 既存のMutationObserverは新規/変化した通知の検知のためにdocument.body配下を
 // 常時観測しているので、そのコールバックに相乗りする形で「表示中として
 // トラッキングしている要素がまだDOM上に残っているか」も毎回チェックする。
+function stopTracking(id) {
+  stopWrappers.get(id)?.();
+  stopWrappers.delete(id);
+  releasePopup(id);
+  pendingPopups.delete(id);
+  linkedTriggers.delete(id);
+  stopTooltip(id);
+  clearHoverPath(id);
+  const interval = trackedHoverIntervals.get(id);
+  if (interval) clearInterval(interval);
+  trackedHoverIntervals.delete(id);
+  trackedWrappers.delete(id);
+  notificationActionTargets.delete(id);
+}
+
 function checkTrackedWrapperRemovals() {
   for (const [id, wrapper] of trackedWrappers) {
     if (!wrapper.isConnected) {
-      trackedWrappers.delete(id);
-      notificationActionTargets.delete(id);
-      submenuActionTargets.delete(id);
-      const interval = trackedHoverIntervals.get(id);
-      if (interval) clearInterval(interval);
-      trackedHoverIntervals.delete(id);
+      seenWrappers.delete(wrapper);
+      stopTracking(id);
       ipcRenderer.send('notification-source-removed', id);
     }
   }
@@ -700,12 +562,15 @@ function checkTrackedWrapperRemovals() {
 
 function startNotificationWatcher() {
   const observer = new MutationObserver(() => {
+    syncTooltips();
+    syncOpenPopups();
     // 要素の追加/削除に限らず、中身の書き換え(同じ要素の使い回し)も
     // 見逃さないよう、mutationが起きるたびに現在の状態を丸ごと見直す。
     scanForNewOrChangedWrappers();
     checkTrackedWrapperRemovals();
   });
 
+  scanForNewOrChangedWrappers();
   observer.observe(document.body, {
     childList: true,
     subtree: true,
@@ -771,6 +636,121 @@ function isButtonUsable(btn) {
   return true;
 }
 
+const POPUP_SELECTOR = '[role="menu"], [role="dialog"], [role="listbox"], [role="toolbar"], [role="grid"], .fui-PopoverSurface, [class*="Callout-main"]';
+const pendingPopups = new Map();
+const linkedTriggers = new Map();
+const hoveredActions = new Map();
+
+function stopTooltip(id) {
+  const state = hoveredActions.get(id);
+  if (!state) return;
+  state.stop?.();
+  hoveredActions.delete(id);
+  ipcRenderer.send('notification-tooltip-clear', { id, actionId: state.actionId });
+}
+
+// ホバー中は遅延表示・内容変更・削除をすべて元のツールチップに合わせる。
+function syncTooltips() {
+  for (const [id, state] of hoveredActions) {
+    const { el, actionId, before } = state;
+    if (!el.isConnected) { stopTooltip(id); updateHoverPath(id, null); continue; }
+    const linked = (el.getAttribute('aria-describedby') || '').split(/\s+/)
+      .map(key => document.getElementById(key)).find(n => n?.matches('[role="tooltip"]'));
+    const visible = n => n.getClientRects().length && !n.closest('[aria-hidden="true"]') && getComputedStyle(n).visibility === 'visible';
+    const node = linked ? (visible(linked) ? linked : null) :
+      Array.from(document.querySelectorAll('[role="tooltip"]')).find(n => !before.has(n) && visible(n));
+    if (node === state.node) continue;
+    state.stop?.();
+    state.node = node;
+    if (node) {
+      state.stop = follow(node, 't', ({ html }) => ipcRenderer.send('notification-tooltip', { id, actionId, html }));
+    } else {
+      ipcRenderer.send('notification-tooltip-clear', { id, actionId });
+    }
+  }
+}
+
+const openPopups = new Map();
+
+function popupVisible(node) {
+  return node.isConnected && node.getClientRects().length &&
+    !node.closest('[hidden], [aria-hidden="true"], [role="tooltip"]') &&
+    (node.closest(NOTIFICATION_AREA_HIDE_SELECTOR) || getComputedStyle(node).visibility === 'visible');
+}
+
+function releasePopup(id) {
+  openPopups.get(id)?.stop();
+  openPopups.delete(id);
+  submenuActionTargets.delete(id);
+}
+
+// メニューを閉じる判断は Teams に任せる。削除と非表示の両方を検知する。
+function syncOpenPopups() {
+  for (const [id, trigger] of linkedTriggers) {
+    if (!trigger.isConnected) {
+      linkedTriggers.delete(id);
+      continue;
+    }
+    const linked = document.getElementById(trigger.getAttribute('aria-controls') || '');
+    if (linked && linked !== openPopups.get(id)?.node && !linked.contains(trigger) &&
+        popupVisible(linked) && linked.querySelector(INTERACTIVE_SELECTOR)) {
+      mirrorPopup(id, linked);
+    }
+  }
+  for (const [id, state] of openPopups) {
+    if (popupVisible(state.node)) continue;
+    releasePopup(id);
+    ipcRenderer.send('notification-submenu', { id, html: '' });
+  }
+}
+
+function mirrorPopup(id, node) {
+  pendingPopups.delete(id);
+  if (openPopups.get(id)?.node === node) return;
+  releasePopup(id);
+  const stop = follow(node, 's', ({ html, actionTargets }) => {
+    submenuActionTargets.set(id, actionTargets);
+    const toast = trackedWrappers.get(id).getBoundingClientRect();
+    const menu = node.getBoundingClientRect();
+    const offset = { x: menu.left - toast.left, y: menu.top - toast.top };
+    ipcRenderer.send('notification-submenu', { id, html, offset });
+  });
+  openPopups.set(id, { node, stop });
+}
+
+// Teams がポータルを遅延描画する場合や既存の非表示メニューを再利用する場合にも対応。
+function watchPopup(id, trigger) {
+  if (trackedWrappers.get(id)?.contains(trigger) && trigger.hasAttribute('aria-controls')) {
+    linkedTriggers.set(id, trigger);
+    pendingPopups.delete(id);
+    return;
+  }
+  const before = new Set(Array.from(document.querySelectorAll(POPUP_SELECTOR)).filter(popupVisible));
+  const initial = document.getElementById(trigger.getAttribute('aria-controls') || '');
+  if (initial && popupVisible(initial)) before.add(initial);
+  const token = {};
+  pendingPopups.set(id, token);
+  let attempts = 20;
+  function check() {
+    if (pendingPopups.get(id) !== token) return;
+    const controlled = document.getElementById(trigger.getAttribute('aria-controls') || '');
+    if (controlled && trackedWrappers.get(id)?.contains(trigger)) linkedTriggers.set(id, trigger);
+    const candidates = controlled ? [controlled] : Array.from(document.querySelectorAll(POPUP_SELECTOR));
+    const popup = candidates.find(node =>
+      (!node.closest(NOTIFICATION_WRAPPER_SELECTOR) || node.closest(NOTIFICATION_WRAPPER_SELECTOR) === trackedWrappers.get(id)) &&
+      !node.contains(trigger) && !node.closest('[role="tooltip"]') &&
+      !before.has(node) && popupVisible(node) && node.querySelector(INTERACTIVE_SELECTOR));
+    if (!popup) {
+      if (--attempts) setTimeout(check, 50);
+      else pendingPopups.delete(id);
+      return;
+    }
+    pendingPopups.delete(id);
+    mirrorPopup(id, popup);
+  }
+  setTimeout(check, 50);
+}
+
 // 通知ウィンドウ(別プロセス/別ウィンドウ)側でボタンがクリックされたり、
 // クイック返信でEnterが押された時、メインプロセス経由でここへ転送されてくる。
 // 実際の送信/応答処理はTeams本体のReact実装にそのまま任せたいので、
@@ -778,47 +758,23 @@ function isButtonUsable(btn) {
 // 実際の操作を代理で行う。
 ipcRenderer.on('notification-action', (event, action) => {
   const { id, actionId, type, value } = action || {};
+  if (type === 'escape') {
+    const menu = openPopups.get(id)?.node;
+    if (menu) {
+      const target = menu.contains(document.activeElement) ? document.activeElement : menu;
+      target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
+    }
+    return;
+  }
   const el = notificationActionTargets.get(id)?.get(actionId)
     || submenuActionTargets.get(id)?.get(actionId);
   if (!el || !el.isConnected) return;
 
   try {
     if (type === 'click') {
-      // "..."(その他の操作)や絵文字リアクションなどは、クリック(または
-      // ホバー)すると Fluent UI のメニュー/ピッカーがTeams本体側のDOM
-      // (wrapperの外、document.body直下など)にポータルとして新規描画される。
-      // これらは開くトリガーがhoverのみの実装もあるため、click前に
-      // 疑似ホバーイベントも送っておく(通常のクリックで開く実装には無害)。
-      const hoverOpts = { bubbles: true, cancelable: true, view: window };
-      el.dispatchEvent(new MouseEvent('mouseenter', hoverOpts));
-      el.dispatchEvent(new MouseEvent('mouseover', hoverOpts));
-
-      const POPUP_SELECTOR = '[role="menu"], [role="dialog"], [role="listbox"], [role="tooltip"], [class*="allout"]';
-      const before = new Set(document.querySelectorAll(POPUP_SELECTOR));
-
-      // role="menu"等を持つ通常のポップアップ検知(下のsetTimeout)とは別に、
-      // リアクション送信確認の演出のような role無しオーバーレイの検知も
-      // 並行して開始しておく。両者は独立していて競合しない。
-      watchForEphemeralOverlay(id);
-
+      if (el.matches(':disabled, [aria-disabled="true"]')) return;
+      watchPopup(id, el);
       el.click();
-
-      setTimeout(async () => {
-        const after = Array.from(document.querySelectorAll(POPUP_SELECTOR));
-        const newPopup = after.find((candidate) => !before.has(candidate));
-        if (!newPopup) return;
-
-        // 小さいメニュー/ピッカー程度であれば通知ウィンドウ内に複製して
-        // 表示を試みる。複製に失敗した場合はTeams本体を前面に出す
-        // フォールバックへ回す。
-        try {
-          const submenuPayload = await extractPopupPayload(newPopup);
-          submenuActionTargets.set(id, submenuPayload.actionTargets);
-          ipcRenderer.send('notification-submenu', { id, html: submenuPayload.html });
-        } catch (err) {
-          ipcRenderer.send('notification-action-opened-popup', id);
-        }
-      }, 120);
     } else if (type === 'submit-text') {
       setNativeValue(el, value ?? '');
       el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -850,60 +806,99 @@ ipcRenderer.on('notification-action', (event, action) => {
   }
 });
 
-// 分離ウィンドウがクリックされた/アクション実行後などで閉じられた場合
-// (main.jsの'closed'イベント経由で送られてくる)、元のwrapperがまだ
-// DOM上に残っていても、もう追跡・疑似ホバーを続ける必要はないので掃除する。
-// 通知ウィンドウ側(notification.html)で実際にマウスの出入りがあった時に
-// 送られてくる。この間だけ本物のwrapperへ疑似ホバーを送り、Teams本体の
-// 自動消去タイマーを止める。マウスが離れたら疑似ホバーもやめ、Teams本来の
-// タイマーに委ねる(=何もしなければ、実物のトースト同様に自然に消える)。
-// 通知ウィンドウ側で、リアクションボタンなど個別の操作要素にマウスが
-// 乗った/離れたことが転送されてくる。本物の要素へ実際にmouseenter/mouseover
-// (離れた時はmouseleave/mouseout)を送ってTeams本体のツールチップ表示条件を
-// 満たしてやり、新たに出現したrole="tooltip"要素があれば複製して
-// 通知ウィンドウ側へ転送する。
-ipcRenderer.on('notification-action-hover', (event, { id, actionId, hovering } = {}) => {
+// 合成イベントだけでは :hover は変わらない。Teams のルールを元の要素に
+// 限定して適用し、拡大率や隣接する絵文字の変化は Teams の CSS に任せる。
+const hoverPaths = new Map();
+const hoverMark = 'data-teams-popout-hover';
+let hoverSheet;
+
+function hoverRules(rules) {
+  const result = [];
+  for (const rule of rules) {
+    if (rule instanceof CSSStyleRule) {
+      if (!rule.selectorText.includes(':hover')) continue;
+      // :not(:hover) などをページ全体に適用しない。
+      const selectors = rule.selectorText.split(',').filter(selector =>
+        selector.includes(':hover') && !selector.includes('(') && !selector.includes('[' + hoverMark));
+      if (selectors.length) {
+        result.push(selectors.join(',').replace(/:hover\b/g, '[' + hoverMark + ']') +
+          ' {' + rule.style.cssText + '}');
+      }
+    } else if (rule instanceof CSSMediaRule || rule instanceof CSSSupportsRule || rule instanceof CSSLayerBlockRule) {
+      const nested = hoverRules(rule.cssRules);
+      if (nested) result.push(rule.cssText.split('{')[0] + '{' + nested + '}');
+    }
+  }
+  return result.join('\n');
+}
+
+function updateHoverPath(id, target) {
+  const wrapper = trackedWrappers.get(id);
+  if (!wrapper) return;
+  const next = new Set();
+  if (trackedHoverIntervals.has(id)) next.add(wrapper);
+  const menu = openPopups.get(id)?.node;
+  const root = menu?.contains(target) ? menu : wrapper;
+  if (target && root.contains(target)) {
+    for (let node = target; node; node = node.parentElement) {
+      next.add(node);
+      if (node === root) break;
+    }
+  }
+  if (!next.size) return clearHoverPath(id);
+  if (!hoverSheet) {
+    const css = [];
+    for (const sheet of [...document.styleSheets, ...document.adoptedStyleSheets]) {
+      if (sheet.disabled || (sheet.media.mediaText && !matchMedia(sheet.media.mediaText).matches)) continue;
+      try { css.push(hoverRules(sheet.cssRules)); } catch { /* 外部 CSS は読み取り不可 */ }
+    }
+    hoverSheet = new CSSStyleSheet();
+    hoverSheet.replaceSync(css.join('\n'));
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, hoverSheet];
+  }
+  for (const node of hoverPaths.get(id) || []) {
+    if (!next.has(node)) node.removeAttribute(hoverMark);
+  }
+  for (const node of next) node.toggleAttribute(hoverMark, true);
+  hoverPaths.set(id, next);
+}
+
+function clearHoverPath(id) {
+  for (const node of hoverPaths.get(id) || []) node.removeAttribute(hoverMark);
+  hoverPaths.delete(id);
+  if (!hoverPaths.size && hoverSheet) {
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter(sheet => sheet !== hoverSheet);
+    hoverSheet = null;
+  }
+}
+
+function dispatchBoundary(el, relatedTarget, entering) {
+  const rect = el.getBoundingClientRect();
+  const opts = { view: window, relatedTarget, clientX: rect.left + rect.width / 2,
+    clientY: rect.top + rect.height / 2, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+  for (const [prefix, EventType] of [['pointer', PointerEvent], ['mouse', MouseEvent]]) {
+    el.dispatchEvent(new EventType(prefix + (entering ? 'over' : 'out'),
+      { ...opts, bubbles: true, cancelable: true }));
+    el.dispatchEvent(new EventType(prefix + (entering ? 'enter' : 'leave'), opts));
+    if (entering) el.dispatchEvent(new EventType(prefix + 'move', { ...opts, bubbles: true }));
+  }
+}
+
+ipcRenderer.on('notification-action-hover', (_, { id, actionId }) => {
   const el = notificationActionTargets.get(id)?.get(actionId)
     || submenuActionTargets.get(id)?.get(actionId);
-  if (!el || !el.isConnected) return;
-
-  const opts = { bubbles: true, cancelable: true, view: window };
-
-  if (hovering) {
-    el.dispatchEvent(new MouseEvent('mouseenter', opts));
-    el.dispatchEvent(new MouseEvent('mouseover', opts));
-    try {
-      el.dispatchEvent(new PointerEvent('pointerenter', { ...opts, pointerId: 1, pointerType: 'mouse' }));
-      el.dispatchEvent(new PointerEvent('pointerover', { ...opts, pointerId: 1, pointerType: 'mouse' }));
-    } catch (err) {}
-
-    const TOOLTIP_SELECTOR = '[role="tooltip"]';
-    const before = new Set(document.querySelectorAll(TOOLTIP_SELECTOR));
-
-    setTimeout(async () => {
-      // ホバーが既に外れていたら、遅れて出てきたツールチップは表示しない
-      if (!el.matches(':hover')) return;
-
-      const after = Array.from(document.querySelectorAll(TOOLTIP_SELECTOR));
-      const newTooltip = after.find((c) => !before.has(c));
-      if (!newTooltip) return;
-
-      try {
-        const payload = await extractPopupPayload(newTooltip);
-        ipcRenderer.send('notification-tooltip', { id, actionId, html: payload.html });
-      } catch (err) {
-        // ツールチップは補助的な表示なので、失敗してもフォールバックはしない
-      }
-    }, 150);
-  } else {
-    el.dispatchEvent(new MouseEvent('mouseout', opts));
-    el.dispatchEvent(new MouseEvent('mouseleave', opts));
-    try {
-      el.dispatchEvent(new PointerEvent('pointerout', { ...opts, pointerId: 1, pointerType: 'mouse' }));
-      el.dispatchEvent(new PointerEvent('pointerleave', { ...opts, pointerId: 1, pointerType: 'mouse' }));
-    } catch (err) {}
-    ipcRenderer.send('notification-tooltip-clear', { id, actionId });
-  }
+  const next = el?.isConnected ? el : null;
+  const previous = hoveredActions.get(id)?.el || null;
+  if (previous === next) return;
+  stopTooltip(id);
+  const before = new Set(document.querySelectorAll('[role="tooltip"]'));
+  if (next?.matches('[aria-haspopup], [aria-controls]')) watchPopup(id, next);
+  updateHoverPath(id, next);
+  if (previous?.isConnected) dispatchBoundary(previous, next, false);
+  if (!next) return;
+  hoveredActions.set(id, { el: next, actionId, before });
+  dispatchBoundary(next, previous, true);
+  syncTooltips();
 });
 
 ipcRenderer.on('notification-hover', (event, { id, hovered } = {}) => {
@@ -913,25 +908,20 @@ ipcRenderer.on('notification-hover', (event, { id, hovered } = {}) => {
   if (hovered) {
     if (!trackedHoverIntervals.has(id)) {
       trackedHoverIntervals.set(id, simulateHoverStart(wrapper));
+      updateHoverPath(id, hoveredActions.get(id)?.el);
     }
   } else {
     const interval = trackedHoverIntervals.get(id);
     if (interval) {
       clearInterval(interval);
       trackedHoverIntervals.delete(id);
+      clearHoverPath(id);
       simulateHoverEnd(wrapper);
     }
   }
 });
 
-ipcRenderer.on('notification-window-closed', (event, id) => {
-  const interval = trackedHoverIntervals.get(id);
-  if (interval) clearInterval(interval);
-  trackedHoverIntervals.delete(id);
-  trackedWrappers.delete(id);
-  notificationActionTargets.delete(id);
-  submenuActionTargets.delete(id);
-});
+ipcRenderer.on('notification-window-closed', (_, id) => stopTracking(id));
 
 contextBridge.exposeInMainWorld('teamsLinuxBridge', {
   // 現状は公開APIなし(preload内で完結)

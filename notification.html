@@ -37,6 +37,9 @@
   #notif-submenu {
     position: absolute;
     z-index: 10;
+    max-width: calc(100vw - 8px);
+    overflow: auto;
+    pointer-events: auto;
   }
   #notif-submenu:empty {
     display: none;
@@ -53,37 +56,12 @@
     display: none;
   }
 
-  /* リアクション送信確認の演出(絵文字が大きく表示されてフェードアウトする等)。
-     ウィンドウ全体に重ねて中央に表示し、演出が終わったら自動的に消える。 */
-  #notif-overlay {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    pointer-events: none;
-    z-index: 20;
-  }
-  #notif-overlay:empty {
-    display: none;
-  }
-  #notif-overlay > * {
-    animation: notif-overlay-pop 1.6s ease-out forwards;
-  }
-  @keyframes notif-overlay-pop {
-    0%   { opacity: 0; transform: scale(0.6); }
-    15%  { opacity: 1; transform: scale(1.05); }
-    25%  { opacity: 1; transform: scale(1); }
-    75%  { opacity: 1; transform: scale(1); }
-    100% { opacity: 0; transform: scale(0.85); }
-  }
 </style>
 </head>
 <body style="position: relative;">
   <div id="container"></div>
   <div id="notif-submenu"></div>
   <div id="notif-tooltip"></div>
-  <div id="notif-overlay"></div>
 
   <script>
     let notificationId = null;
@@ -105,6 +83,7 @@
     function collapseSubmenu() {
       const submenuEl = document.getElementById('notif-submenu');
       if (submenuEl && submenuEl.innerHTML) {
+        document.body.style.paddingTop = '';
         submenuEl.innerHTML = '';
         submenuEl.style.top = '';
         submenuEl.style.left = '';
@@ -144,17 +123,19 @@
 
     function setHoverActionId(actionId) {
       if (actionId === currentHoverActionId) return;
-      if (currentHoverActionId) {
-        window.notificationBridge?.hoverAction(notificationId, currentHoverActionId, false);
-      }
+      document.getElementById('notif-tooltip').replaceChildren();
       currentHoverActionId = actionId;
-      if (actionId) {
-        window.notificationBridge?.hoverAction(notificationId, actionId, true);
-      }
+      window.notificationBridge?.hoverAction(notificationId, actionId);
     }
+
+    document.documentElement.addEventListener('mouseenter', () => window.notificationBridge?.setHovered(true));
+    document.documentElement.addEventListener('mouseleave', () => window.notificationBridge?.setHovered(false));
 
     document.addEventListener('mouseover', (e) => {
       const target = e.target.closest?.('[data-notif-action-id]');
+      if (target && !target.closest('#notif-submenu') && !document.getElementById('notif-submenu').hasChildNodes()) {
+        pendingSubmenuAnchor = target;
+      }
       setHoverActionId(target ? target.getAttribute('data-notif-action-id') : null);
     });
 
@@ -166,9 +147,11 @@
 
     document.addEventListener('click', (e) => {
       if (e.button !== 0) return;
+      if (e.target.closest('button, a')) e.preventDefault();
 
       const actionTarget = e.target.closest?.('[data-notif-action-id]');
       if (actionTarget) {
+        if (actionTarget.matches(':disabled, [aria-disabled="true"]')) return;
         if (actionTarget.matches(TEXT_ENTRY_SELECTOR)) {
           return; // 入力欄へのフォーカスとして扱う。通知は閉じない
         }
@@ -184,20 +167,20 @@
 
         window.notificationBridge?.sendAction(notificationId, actionId, 'click');
 
-        // サブメニュー(リアクションピッカー等)内の項目を選んだ場合は、
-        // 選択後にメニュー自体を閉じるのが自然な挙動なので畳んでおく。
-        if (actionTarget.closest('#notif-submenu')) {
-          collapseSubmenu();
-        }
         return;
       }
 
+      if (e.target.closest('#notif-submenu')) return;
       window.notificationBridge?.notifyClicked();
     });
 
     // クイック返信欄でEnter(Shift+Enterは除く)が押されたら、
     // 入力内容を送信操作としてTeams本体側へ転送する。
     document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !e.isComposing && document.querySelector('#notif-submenu > *')) {
+        window.notificationBridge?.sendAction(notificationId, null, 'escape');
+        return;
+      }
       if (e.key !== 'Enter' || e.shiftKey) return;
 
       const target = e.target.closest?.('[data-notif-action-id]');
@@ -218,6 +201,53 @@
       if (target.isContentEditable) target.setAttribute('contenteditable', 'false');
     });
 
+    // Teams 側の同じ要素は同じノードとして維持し、入力・スクロールを保つ。
+    function patchChildren(parent, incoming) {
+      const keys = new Map();
+      for (const child of parent.children) {
+        const key = child.getAttribute('data-mirror-key');
+        if (key) keys.set(key, child);
+      }
+      let cursor = parent.firstChild;
+      for (const next of Array.from(incoming.childNodes)) {
+        const key = next.getAttribute?.('data-mirror-key');
+        const existing = key ? keys.get(key) : cursor;
+        if (!existing || existing.nodeName !== next.nodeName ||
+            (!key && existing.hasAttribute?.('data-mirror-key'))) {
+          parent.insertBefore(next, cursor);
+          continue;
+        }
+        if (existing !== cursor) parent.moveBefore(existing, cursor);
+        if (next.nodeType === Node.ELEMENT_NODE) {
+          for (const attr of [...existing.attributes]) {
+            if (!next.hasAttribute(attr.name)) existing.removeAttribute(attr.name);
+          }
+          for (const attr of next.attributes) {
+            if (existing.getAttribute(attr.name) !== attr.value) existing.setAttribute(attr.name, attr.value);
+          }
+          if (!existing.matches(TEXT_ENTRY_SELECTOR)) patchChildren(existing, next);
+        } else if (existing.nodeValue !== next.nodeValue) {
+          existing.nodeValue = next.nodeValue;
+        }
+        cursor = existing.nextSibling;
+      }
+      while (cursor) {
+        const obsolete = cursor;
+        cursor = cursor.nextSibling;
+        obsolete.remove();
+      }
+    }
+
+    function renderMirror(parent, html) {
+      const template = document.createElement('template');
+      template.innerHTML = html;
+      patchChildren(parent, template.content);
+    }
+
+    document.addEventListener('error', event => {
+      if (event.target instanceof HTMLImageElement) event.target.hidden = true;
+    }, true);
+
     window.notificationBridge?.onPayload((data) => {
       notificationId = data.id;
 
@@ -225,44 +255,44 @@
       // preload.js側でcomputed styleを焼き込み、notification-preload.js側で
       // 危険なタグ/属性を除去済みのHTMLをそのまま描画する。
       // (Teams本来の見た目をそのまま複製するための innerHTML 利用)
-      container.innerHTML = data.html;
-
-      // blob:除去で漏れたものや、その他の理由で読み込みに失敗した画像は
-      // 壊れたアイコン/altテキストをそのまま見せず非表示にする
-      container.querySelectorAll('img').forEach((img) => {
-        img.addEventListener('error', () => {
-          img.style.display = 'none';
-        });
-      });
-
-      // レイアウト確定後の実際の高さをメインプロセスへ報告し、
-      // ウィンドウサイズをコンテンツに合わせてから表示してもらう
+      renderMirror(container, data.html);
       requestAnimationFrame(reportTotalSize);
     });
 
     // 「…」メニューや絵文字リアクションピッカーなど、後から複製されて
     // 届いたポップアップを、それを開いたトリガーの近くに浮かせて表示する。
-    window.notificationBridge?.onSubmenu((html) => {
+    window.notificationBridge?.onSubmenu((html, offset) => {
       const submenuEl = document.getElementById('notif-submenu');
       if (!submenuEl) return;
 
-      submenuEl.innerHTML = html || '';
-
-      submenuEl.querySelectorAll('img').forEach((img) => {
-        img.addEventListener('error', () => {
-          img.style.display = 'none';
-        });
-      });
-
+      if (!html) {
+        collapseSubmenu();
+        return;
+      }
+      renderMirror(submenuEl, html);
       requestAnimationFrame(() => {
-        positionSubmenu(submenuEl, pendingSubmenuAnchor);
-
-        // オーバーレイなので通常はウィンドウを押し広げないが、配置の結果
-        // 現在のウィンドウ高さより下にはみ出す場合だけ高さを追従させる。
-        const bottom = submenuEl.offsetTop + submenuEl.offsetHeight;
-        if (bottom > document.body.clientHeight) {
-          window.notificationBridge?.reportSize(notificationId, bottom);
+        if (!submenuEl.hasChildNodes()) return;
+        submenuEl.style.maxHeight = '';
+        // Teams の通知を原点とした相対位置を使う。上に出る場合は
+        // 下端を固定したままウィンドウを上方向に広げる。
+        document.body.style.paddingTop = '';
+        const width = document.body.clientWidth;
+        const height = document.getElementById('container').offsetHeight;
+        if (offset && Number.isFinite(offset.x) && Number.isFinite(offset.y) &&
+            offset.y < height + 48 && offset.y + submenuEl.offsetHeight > -48 &&
+            offset.x < width && offset.x + submenuEl.offsetWidth > 0) {
+          const extra = Math.max(0, Math.min(-offset.y, 360 - height));
+          document.body.style.paddingTop = extra + 'px';
+          submenuEl.style.right = 'auto';
+          submenuEl.style.left = Math.max(0, Math.min(offset.x, width - submenuEl.offsetWidth)) + 'px';
+          submenuEl.style.top = Math.max(0, offset.y + extra) + 'px';
+        } else {
+          positionSubmenu(submenuEl, pendingSubmenuAnchor);
         }
+        const top = Math.min(submenuEl.offsetTop, 360 - Math.min(140, submenuEl.offsetHeight));
+        submenuEl.style.top = top + 'px';
+        submenuEl.style.maxHeight = (360 - top) + 'px';
+        reportTotalSize();
       });
     });
 
@@ -271,15 +301,9 @@
     // サブメニューと同じロジックを流用)。
     window.notificationBridge?.onTooltip(({ actionId, html }) => {
       const tooltipEl = document.getElementById('notif-tooltip');
-      if (!tooltipEl) return;
+      if (!tooltipEl || actionId !== currentHoverActionId) return;
 
-      tooltipEl.innerHTML = html || '';
-      tooltipEl.querySelectorAll('img').forEach((img) => {
-        img.addEventListener('error', () => {
-          img.style.display = 'none';
-        });
-      });
-
+      renderMirror(tooltipEl, html);
       requestAnimationFrame(() => {
         const anchor = actionId
           ? document.querySelector(`[data-notif-action-id="${CSS.escape(actionId)}"]`)
@@ -296,32 +320,6 @@
       if (tooltipEl) tooltipEl.innerHTML = '';
     });
 
-    // リアクション送信確認の演出(絵文字が大きく表示されてフェードアウトする等)。
-    // 中央にオーバーレイ表示し、CSSアニメーション終了 or 本体側からの
-    // clear通知のどちらか早い方で消す。
-    window.notificationBridge?.onOverlay((html) => {
-      const overlayEl = document.getElementById('notif-overlay');
-      if (!overlayEl) return;
-
-      overlayEl.innerHTML = html || '';
-      overlayEl.querySelectorAll('img').forEach((img) => {
-        img.addEventListener('error', () => {
-          img.style.display = 'none';
-        });
-      });
-
-      const child = overlayEl.firstElementChild;
-      if (child) {
-        child.addEventListener('animationend', () => {
-          if (overlayEl.firstElementChild === child) overlayEl.innerHTML = '';
-        }, { once: true });
-      }
-    });
-
-    window.notificationBridge?.onOverlayClear(() => {
-      const overlayEl = document.getElementById('notif-overlay');
-      if (overlayEl) overlayEl.innerHTML = '';
-    });
   </script>
 </body>
 </html>
