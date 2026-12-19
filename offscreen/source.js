@@ -17,6 +17,22 @@ let sequence = 0;
 let previous = '';
 let selected = new Set();
 let active, before;
+
+// Fluent renders the menu in a portal. Crossing into it must not restart
+// the toast's dismissal timer while the user is choosing a command.
+for (const type of ['pointerout', 'mouseout', 'pointerleave', 'mouseleave']) {
+  window.addEventListener(type, event => {
+    if (!active || !active.contains(event.target) || !(event.relatedTarget instanceof Element) ||
+        active.contains(event.relatedTarget)) return;
+    const menu = event.relatedTarget?.closest?.('[role="menu"],.fui-PopoverSurface');
+    if (!menu || before?.has(menu)) return;
+    const box = rect(menu), toast = rect(active);
+    if (box && toast && near(box, toast, 48) &&
+        (menu.matches('[role="menu"]') || menu.querySelector('[role="menuitem"]'))) {
+      event.stopImmediatePropagation();
+    }
+  }, true);
+}
 function key(node) {
   if (!keys.has(node)) keys.set(node, ++sequence);
   return keys.get(node);
@@ -107,13 +123,62 @@ function routeSettings(event) {
   }));
   sync();
 }
+function callAction(el) {
+  const refs = ['aria-labelledby', 'aria-describedby'].flatMap(attr =>
+    (el.getAttribute(attr) || '').split(/\s+/).map(id => document.getElementById(id)?.textContent));
+  const label = [el.dataset.tid, el.dataset.testid, el.title, el.getAttribute('aria-label'),
+    el.textContent, ...refs, el.querySelector('svg')?.getAttribute('data-icon-name')].join(' ');
+  if (/拒否|辞退|断る|decline|reject|hang[-_ ]?up/i.test(label)) return 'decline';
+  if (/閉じる|非表示にする|dismiss|\bclose\b|[×✕✖✗]/i.test(label)) return 'dismiss';
+  if (!/応答|電話に出る|通話に出る|受ける|answer|accept|pick[-_ ]?up|call[-_ ]?audio|call[-_ ]?video/i.test(label)) return;
+  if (/音声のみ|without video|audio only/i.test(label)) return 'audio';
+  return /video|camera|ビデオ|カメラ|映像/i.test(label) ? 'video' : 'audio';
+}
+
+let pressedAnswer;
 for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+  window.addEventListener(type, event => {
+    if (!event.isTrusted || event.button !== 0) return;
+    if (type === 'pointerdown') pressedAnswer = null;
+    const button = event.target.closest?.('button,[role="button"]');
+    const card = button?.closest(toastSelector);
+    if (!card) return;
+    const action = callAction(button);
+    if (action === 'dismiss') {
+      // Let Teams close the painted card and mirror only explicit call dismissals.
+      if (type === 'click' && [...card.querySelectorAll('button,[role="button"]')]
+          .some(el => ['audio', 'video'].includes(callAction(el)))) {
+        ipcRenderer.send('osr-dismiss-call');
+      }
+      return;
+    }
+    if (!action || action === 'decline') return;
+    const hasDecline = [...card.querySelectorAll('button,[role="button"]')].some(el => callAction(el) === 'decline');
+    if (!hasDecline && !/着信|通話|電話|incoming[-_ ]?call|calling you|audio|video|call|音声|ビデオ/i.test(
+      [button.getAttribute('aria-label'), button.dataset.tid, button.dataset.testid,
+        card.getAttribute('aria-label'), card.textContent].join(' '))) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (type === 'pointerdown') pressedAnswer = button;
+    if (type === 'pointerup' && pressedAnswer === button) {
+      pressedAnswer = null;
+      ipcRenderer.send('osr-forward-answer', action);
+    }
+  }, true);
   window.addEventListener(type, routeSettings, true);
 }
 
 // Limit short-lived, role-less reaction portals to the click and its toast.
 function beginEffect(event) {
   if (!active || ![...selected].some(n => n.contains(event.target))) return;
+  const trigger = event.target.closest('button,[role="button"]');
+  if (trigger && active.contains(trigger) &&
+      /その他|さらに表示|more[-_ ]?(?:options|actions)|…|\.\.\./i.test(
+        [trigger.dataset.tid, trigger.dataset.testid, trigger.title,
+          trigger.getAttribute('aria-label'), trigger.textContent].join(' '))) {
+    effect = null;
+    return;
+  }
   if (event.target.closest('input,textarea,[contenteditable="true"]')) return;
   const toast = rect(active);
   if (!toast) return;
@@ -244,6 +309,59 @@ function visibleToasts() {
   });
 }
 
+// Background elements can be siblings of the controls, outside the wrapper.
+const backdrops = new Map();
+function callBackdrop(node, box, next, backgrounds) {
+  const actions = [...node.querySelectorAll('button,[role="button"]')].map(callAction);
+  if (!actions.some(action => action === 'audio' || action === 'video') ||
+      !(actions.includes('decline') || /着信|incoming call|calling you/i.test(node.textContent))) return false;
+  let root = node;
+  for (let el = node.parentElement; el && el !== document.body; el = el.parentElement) {
+    const r = rect(el);
+    if (!r || Math.abs(r.width - box.width) > 32 || Math.abs(r.height - box.height) > 32 ||
+        el.querySelectorAll(toastSelector).length !== 1) break;
+    backgrounds.add(el);
+    root = el;
+  }
+  let native = false;
+  for (const el of [root, ...root.querySelectorAll('*')]) {
+    if (el.hasAttribute('data-osr-call-art')) continue;
+    if (el.tagName === 'IMG' && el.loading === 'lazy') el.loading = 'eager';
+    const r = el.getBoundingClientRect();
+    if (r.width < box.width * 0.6 || r.height < box.height * 0.5) continue;
+    const style = getComputedStyle(el);
+    const image = el.tagName === 'IMG' && el.naturalWidth || style.backgroundImage.includes('url(');
+    if (image || ['::before','::after'].some(p => getComputedStyle(el,p).backgroundImage.includes('url('))) {
+      native = true;
+      if (!node.contains(el) && !el.contains(node)) backgrounds.add(el);
+    }
+  }
+  if (native) return true;
+  const avatar = [...node.querySelectorAll('.fui-Avatar img,img.fui-Avatar__image,[data-tid*="avatar" i] img,img[data-tid*="avatar" i]')]
+    .find(img => img.naturalWidth && img.naturalHeight);
+  if (!avatar) return true;
+  let art = backdrops.get(node);
+  if (!art) {
+    art = document.createElement('canvas');
+    art.setAttribute('data-osr-call-art', '');
+    art.setAttribute('aria-hidden', 'true');
+    art.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;pointer-events:none;opacity:.18;overflow:hidden';
+    backdrops.set(node, art);
+  }
+  if (art.parentElement !== node) node.append(art);
+  if (art.width !== box.width || art.height !== box.height || art.photo !== avatar.currentSrc) {
+    art.width = box.width;
+    art.height = box.height;
+    const ctx = art.getContext('2d');
+    const side = Math.max(box.width, box.height) + 96;
+    ctx.filter = 'blur(16px)';
+    ctx.drawImage(avatar, (box.width-side)/2, (box.height-side)/2, side, side);
+    art.photo = avatar.currentSrc;
+  }
+  next.add(art);
+  return true;
+}
+
 function sync() {
   const toasts = visibleToasts().filter(n => {
     if (!effectWrapper(n)) {
@@ -259,10 +377,26 @@ function sync() {
   });
   const next = new Set(toasts);
   const backgrounds = new Set();
-  const items = toasts.map(node => ({ id: key(node), areas: [rect(node)] }));
+  const items = toasts.map(node => {
+    const box = rect(node);
+    try {
+      if (box) callBackdrop(node, box, next, backgrounds);
+    } catch (error) {
+      console.warn('[offscreen] Call backdrop unavailable', error.name);
+    }
+    return { id: key(node), areas: [box] };
+  });
+  for (const [node, art] of backdrops) {
+    if (!next.has(art)) {
+      art.remove();
+      backdrops.delete(node);
+    }
+  }
   if (!toasts.includes(active)) active = null;
   if (active) {
     const item = items.find(i => i.id === key(active));
+    if (active.querySelector('[aria-haspopup="menu"][aria-expanded="true"]') ||
+        [...active.querySelectorAll('[role="menu"]')].some(el => rect(el))) item.menuOpen = true;
     const linked = [...active.querySelectorAll('[aria-controls],[aria-describedby]')]
       .flatMap(el => [el.getAttribute('aria-controls'), el.getAttribute('aria-describedby')])
       .flatMap(ids => (ids || '').split(/\s+/)).map(id => document.getElementById(id));
@@ -273,6 +407,7 @@ function sync() {
       const base = item.areas[0];
       if (!box || !near(box, base, 48)) continue;
       next.add(node);
+      if (node.matches('[role="menu"]') || node.querySelector('[role="menuitem"]')) item.menuOpen = true;
       item.areas.push(popupBox(node, box, backgrounds));
     }
   }
@@ -305,18 +440,28 @@ let scheduled = false;
 function schedule() {
   if (scheduled) return;
   scheduled = true;
-  requestAnimationFrame(() => {
+  // An idle hidden renderer may not receive a frame until it has painted.
+  const run = () => {
+    if (!scheduled) return;
     scheduled = false;
+    cancelAnimationFrame(frame);
+    clearTimeout(timer);
     sync();
     if (effect?.nodes.size || [...selected].some(node =>
         node.getAnimations({ subtree: true }).some(a => a.playState === 'running'))) schedule();
-  });
+  };
+  const frame = requestAnimationFrame(run);
+  const timer = setTimeout(run, 80);
 }
 const resize = new ResizeObserver(schedule);
 window.addEventListener('DOMContentLoaded', () => {
+  document.addEventListener('load', event => {
+    if (event.target.tagName === 'IMG' && event.target.closest(toastSelector)) schedule();
+  }, true);
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(`
     html, body { background: transparent !important; }
+    [data-testid="notification-wrapper"]:has(> [data-osr-call-art]) { isolation: isolate; }
     html body, html body * { visibility: hidden !important; }
     html body [${shellMark}], html body [${shellMark}]::before, html body [${shellMark}]::after,
     html body [${mark}], html body [${mark}] * { visibility: visible !important; }

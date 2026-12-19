@@ -27,7 +27,7 @@ function crop(image, bounds, areas, scale) {
   return { pixels, width, height, cssWidth: bounds.width, cssHeight: bounds.height };
 }
 
-function attach(owner, ua, fixture) {
+function attach(owner, ua, fixture, onShown = () => {}) {
   const views = new Map();
   let preferredCorner = null;
   let latestItems = [];
@@ -41,7 +41,7 @@ function attach(owner, ua, fixture) {
     clearTimeout(leaveTimer);
     leaveTimer = null;
     hoveredView = null;
-    if (valid() && !heldToasts.size) wc.sendInputEvent({ type: 'mouseMove', x: 0, y: 0 });
+    if (valid() && !heldToasts.size && !view.menuOpen) wc.sendInputEvent({ type: 'mouseMove', x: 0, y: 0 });
   }
 
   function syncHover(view) {
@@ -124,10 +124,15 @@ function attach(owner, ua, fixture) {
     }
     const work = screen.getPrimaryDisplay().workArea;
     const positions = placement(items, viewport, work, preferredCorner);
-    for (const { id, areas, anchor } of items.reverse()) {
+    for (const { id, areas, anchor, menuOpen } of items.reverse()) {
       // Effects can extend a live notification, never create a window.
       if (anchor && !views.has(id)) continue;
       const view = views.get(id) || create(id);
+      const menuClosed = view.menuOpen && !menuOpen;
+      view.menuOpen = !!menuOpen;
+      if (menuClosed && !hoveredView && !heldToasts.size) {
+        wc.sendInputEvent({ type: 'mouseMove', x: 0, y: 0 });
+      }
       const toast = anchor || areas[0];
       const boxes = anchor ? [anchor, ...areas] : areas;
       const x = Math.min(...boxes.map(r => r.x));
@@ -212,7 +217,10 @@ function attach(owner, ua, fixture) {
       };
       view.win.webContents.send('osr-frame', { ...frame, revision: view.revision,
         toast, frozen: view.frozen, remember: !view.frozen && view.areas.length === 1 });
-      if (!view.win.isVisible()) view.win.showInactive();
+      if (!view.win.isVisible()) {
+        view.win.showInactive();
+        onShown();
+      }
     }
   });
   function settingsStatus(event, stage) {
@@ -316,11 +324,33 @@ function attach(owner, ua, fixture) {
       console.info(valid() ? '[offscreen] Teams origin loaded' : '[offscreen] Waiting for sign-in');
     });
     // Start the second renderer only after the visible session reaches Teams.
-    function loadTeams() {
-      const url = URL.parse(owner.webContents.getURL());
-      if (!wc.isDestroyed() && url?.protocol === 'https:' && ['teams.microsoft.com','teams.live.com','teams.cloud.microsoft'].includes(url.hostname)
-          && !valid() && !wc.isLoading()) wc.loadURL(url.origin + '/v2/');
+    let retry, failures = 0;
+    function retryLoad() {
+      if (retry || failures >= 4 || owner.isDestroyed() || wc.isDestroyed()) return;
+      retry = setTimeout(() => {
+        retry = null;
+        loadTeams(true);
+      }, 2000 * 2 ** failures++);
     }
+    function loadTeams(force = false) {
+      if (owner.isDestroyed() || wc.isDestroyed()) return;
+      const url = URL.parse(owner.webContents.getURL());
+      if (url?.protocol === 'https:' && ['teams.microsoft.com','teams.live.com','teams.cloud.microsoft'].includes(url.hostname)
+          && (force === true || !valid()) && !wc.isLoadingMainFrame()) {
+        wc.loadURL(url.origin + '/v2/').catch(error => {
+          if (error.code !== 'ERR_ABORTED') retryLoad();
+        });
+      }
+    }
+    wc.on('render-process-gone', retryLoad);
+    wc.on('preload-error', (_, __, error) => console.error('[offscreen] Preload failed:', error.message));
+    wc.on('did-finish-load', () => {
+      if (!valid()) return;
+      clearTimeout(retry);
+      retry = null;
+      failures = 0;
+    });
+    source.once('closed', () => clearTimeout(retry));
     owner.webContents.on('did-finish-load', loadTeams);
     owner.webContents.on('did-navigate-in-page', loadTeams);
   }
