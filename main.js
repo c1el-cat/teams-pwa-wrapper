@@ -1,19 +1,34 @@
-const { app, BrowserWindow, ipcMain, shell, screen, Menu, session, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, screen, Menu, session, dialog, Tray, nativeImage } = require('electron');
 const path = require('path');
 
 const useOffscreen = process.argv.includes('--teams-offscreen');
 let mainWindow;
+let tray, quitting = false;
+app.on('web-contents-created', (_, contents) => {
+  contents.on('will-prevent-unload', event => {
+    // Ignore a page's beforeunload veto only during an explicit app quit.
+    if (quitting) event.preventDefault();
+  });
+});
+app.on('before-quit', () => {
+  if (quitting) return;
+  quitting = true;
+  // A hung background renderer may never answer the close request.
+  setTimeout(() => app.exit(0), 5000).unref();
+});
+app.on('will-quit', () => tray?.destroy());
+function showTeams() {
+  if (quitting || !mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
 // Both rendering modes share one profile. A second process would open its
 // own notifications and contend for the same Chromium storage.
 if (!app.requestSingleInstanceLock()) {
   app.exit(0);
 } else {
-  app.on('second-instance', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-  });
+  app.on('second-instance', showTeams);
 }
 const notificationWindows = [];
 
@@ -30,10 +45,63 @@ const NOTIF_MARGIN = 12;
 const NOTIF_FALLBACK_CLOSE_MS = 5 * 60 * 1000; // 5分
 const NOTIF_SIZE_FALLBACK_MS = 800; // レンダラーからの高さ報告が来なかった時の保険
 
+let notificationSource;
+async function getPresenceWindow() {
+  if (notificationSource && !notificationSource.isDestroyed()) return notificationSource;
+  if (useOffscreen) throw new Error('Notification renderer unavailable');
+  // Classic notifications have no Teams page of their own.
+  const url = new URL(mainWindow.webContents.getURL());
+  if (!['https://teams.microsoft.com', 'https://teams.live.com', 'https://teams.cloud.microsoft'].includes(url.origin)) {
+    throw new Error('Teams sign-in required');
+  }
+  const win = new BrowserWindow({ show: false, width: 1280, height: 800,
+    webPreferences: { partition: 'persist:teams', backgroundThrottling: false, sandbox: true } });
+  notificationSource = win;
+  win.webContents.setAudioMuted(true);
+  win.webContents.setUserAgent(mainWindow.webContents.getUserAgent());
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  try {
+    await win.loadURL(url.origin + '/v2/');
+    return win;
+  } catch (error) {
+    if (!win.isDestroyed()) win.destroy();
+    throw error;
+  }
+}
+const presenceMenu = require('./presence')(getPresenceWindow, dialog,
+  () => useOffscreen ? notificationSource : mainWindow);
+
+function statusSubmenu() {
+  return { label: 'ステータス', submenu: presenceMenu.bindMenu(Menu.buildFromTemplate(presenceMenu())) };
+}
+
+function installTray() {
+  // A monochrome T for the macOS menu bar.
+  const pixels = Buffer.alloc(32 * 32 * 4);
+  for (let y = 4; y < 28; y++) {
+    for (let x = 4; x < 28; x++) {
+      if (y < 9 || (x >= 13 && x < 19)) {
+        pixels.writeUInt32LE(process.platform === 'darwin' ? 0xff000000 : 0xffffffff, (y * 32 + x) * 4);
+      }
+    }
+  }
+  const icon = nativeImage.createFromBitmap(pixels, { width: 32, height: 32, scaleFactor: 2 });
+  if (process.platform === 'darwin') icon.setTemplateImage(true);
+  tray = new Tray(icon);
+  tray.setToolTip('Teams');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Teams を開く', click: showTeams },
+    { type: 'separator' },
+    statusSubmenu(),
+    { type: 'separator' },
+    { label: 'Teams を終了', click: () => setImmediate(() => app.quit()) }
+  ]));
+}
+
 function installMacMenu() {
   const menu = Menu.buildFromTemplate([
     { role: 'appMenu' },
-    { label: 'Teams', submenu: [{
+    { label: 'Teams', submenu: [statusSubmenu(), {
       label: 'パスキーで開く（別ブラウザ）',
       click() {
         try {
@@ -63,6 +131,12 @@ function createWindow() {
     }
   });
 
+  mainWindow.on('close', event => {
+    if (quitting) return;
+    event.preventDefault();
+    mainWindow.hide();
+  });
+
   // Teams Web はブラウザのUser-Agentをチェックして警告を出すことがあるため、
   // Electron特有の文字列を除去してEdgeっぽく見せる
   const ua = mainWindow.webContents
@@ -71,7 +145,7 @@ function createWindow() {
   mainWindow.webContents.setUserAgent(ua);
 
   require('./offscreen/zoom')(mainWindow.webContents);
-  if (useOffscreen) require('./offscreen/controller')(mainWindow, ua);
+  if (useOffscreen) notificationSource = require('./offscreen/controller')(mainWindow, ua).source;
   mainWindow.loadURL('https://teams.microsoft.com/v2/');
 
 
@@ -104,6 +178,7 @@ app.whenReady().then(() => {
   teamsSession.setPermissionRequestHandler((contents, permission, callback) => callback(!!allow(contents, permission)));
   if (process.platform === 'darwin') installMacMenu();
   createWindow();
+  installTray();
 });
 
 app.on('window-all-closed', () => {
@@ -111,7 +186,9 @@ app.on('window-all-closed', () => {
 });
 
 app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  if (quitting) return;
+  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+  else showTeams();
 });
 
 function clamp(value, min, max) {
@@ -233,8 +310,7 @@ function showNotificationWindow(payload) {
   // 元のNotificationインスタンスのクリックハンドラも発火させてから閉じる
   notifWin.__onClickHandler = () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+      showTeams();
       mainWindow.webContents.send('notification-click-callback', payload.id);
     }
     closeThisWindow();
@@ -336,7 +412,6 @@ ipcMain.on('notification-submenu', (event, { id, html, offset }) => {
 // (通知ウィンドウ自体は閉じない。クイック返信など通知内で完結する操作には影響しない)
 ipcMain.on('notification-action-opened-popup', (event) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
+    showTeams();
   }
 });

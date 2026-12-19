@@ -47,7 +47,8 @@ for (const [name, type] of Object.entries({
   mousemove: 'mouseMove', mousedown: 'mouseDown', mouseup: 'mouseUp',
   mouseleave: 'mouseLeave', wheel: 'mouseWheel'
 })) {
-  window.addEventListener(name, event => {
+  const target = name === 'mouseleave' ? document : window;
+  target.addEventListener(name, event => {
     if (!event.isTrusted || event.button > 0) return;
     ipcRenderer.send('osr-pointer', { revision, type, x: event.clientX, y: event.clientY,
       deltaX: -event.deltaX, deltaY: -event.deltaY, count: event.detail });

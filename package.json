@@ -25,6 +25,7 @@
     },
     "files": [
       "main.js",
+      "presence.js",
       "passkey.js",
       "webauthn.js",
       "preload.js",

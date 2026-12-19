@@ -34,6 +34,29 @@ function attach(owner, ua, fixture) {
   let focusedToast = null;
   const heldToasts = new Set();
   let holdTimer;
+  let hoveredView, leaveTimer;
+
+  function endHover(view) {
+    if (hoveredView !== view) return;
+    clearTimeout(leaveTimer);
+    leaveTimer = null;
+    hoveredView = null;
+    if (valid() && !heldToasts.size) wc.sendInputEvent({ type: 'mouseMove', x: 0, y: 0 });
+  }
+
+  function syncHover(view) {
+    if (hoveredView !== view || !valid()) return;
+    const cursor = screen.getCursorScreenPoint();
+    const bounds = view.win.getContentBounds();
+    const x = cursor.x - bounds.x + view.bounds.x;
+    const y = cursor.y - bounds.y + view.bounds.y;
+    if (view.frozen || !view.areas.some(r => contains(r, x, y))) {
+      endHover(view);
+      return;
+    }
+    const zoom = scaleGoal * wc.getZoomFactor();
+    wc.sendInputEvent({ type: 'mouseMove', x: Math.round(x * zoom), y: Math.round(y * zoom) });
+  }
   // The offscreen renderer can report DPR 1 even on a Retina screen.
   const scaleGoal = screen.getPrimaryDisplay().scaleFactor;
   const viewport = { width: 1280, height: 800 };
@@ -77,6 +100,7 @@ function attach(owner, ua, fixture) {
     win.on('closed', () => {
       if (focusedToast === id) focusedToast = null;
       heldToasts.delete(id);
+      endHover(view);
       views.delete(id);
       console.info('[offscreen] Window closed', { id });
     });
@@ -97,7 +121,6 @@ function attach(owner, ua, fixture) {
     if (!heldToasts.size) {
       clearInterval(holdTimer);
       holdTimer = null;
-      wc.sendInputEvent({ type: 'mouseMove', x: 0, y: 0 });
     }
     const work = screen.getPrimaryDisplay().workArea;
     const positions = placement(items, viewport, work, preferredCorner);
@@ -114,13 +137,14 @@ function attach(owner, ua, fixture) {
       view.toast = toast;
       view.frozen = !!anchor;
       view.win.setIgnoreMouseEvents(view.frozen);
+      if (view.bounds?.x !== x || view.bounds?.y !== y) view.revision++;
       view.bounds = { x, y, width, height };
       view.areas = areas;
-      view.revision++;
       const position = positions.get(id);
       const left = Math.min(work.x + work.width - width, position.x + x - toast.x);
       const top = Math.min(work.y + work.height - height, position.y + y - toast.y);
       view.win.setBounds({ x: Math.max(work.x, left), y: Math.max(work.y, top), width, height });
+      if (hoveredView === view && !leaveTimer) syncHover(view);
       if (view.frozen && focusedToast === id) resetFocus();
     }
     if (views.size) wc.invalidate();
@@ -141,12 +165,23 @@ function attach(owner, ua, fixture) {
 
   function pointer(event, input) {
     const view = [...views.values()].find(v => v.win.webContents === event.sender);
-    if (!view || view.frozen || !valid() || input.revision !== view.revision) return;
-    const x = Math.floor(view.bounds.x + input.x), y = Math.floor(view.bounds.y + input.y);
-    if (input.type === 'mouseLeave' || !view.areas.some(r => contains(r, x, y))) {
-      wc.sendInputEvent({ type: 'mouseMove', x: 0, y: 0 });
+    if (!view || view.frozen || !valid()) return;
+    if (input.revision !== view.revision && input.type !== 'mouseLeave') {
+      if (input.type === 'mouseMove') syncHover(view);
       return;
     }
+    const x = Math.floor(view.bounds.x + input.x), y = Math.floor(view.bounds.y + input.y);
+    if (input.type === 'mouseLeave' || !view.areas.some(r => contains(r, x, y))) {
+      // Window resizing and the gap to a menu can both produce a transient exit.
+      if (hoveredView === view && !leaveTimer) leaveTimer = setTimeout(() => {
+        leaveTimer = null;
+        syncHover(view);
+      }, 100);
+      return;
+    }
+    clearTimeout(leaveTimer);
+    leaveTimer = null;
+    hoveredView = view;
     const zoom = scaleGoal * wc.getZoomFactor();
     const mouse = { type: input.type, x: Math.round(x * zoom), y: Math.round(y * zoom) };
     if (input.type === 'mouseWheel') {
@@ -201,6 +236,7 @@ function attach(owner, ua, fixture) {
         y: Math.round((view.toast.y + Math.min(24, view.toast.height / 2)) * zoom)
       });
       if (!holdTimer) holdTimer = setInterval(() => {
+        if (hoveredView) return;
         const current = [...heldToasts].map(key => views.get(key)).find(Boolean);
         if (!current || wc.isDestroyed()) return;
         const factor = scaleGoal * wc.getZoomFactor();
@@ -244,6 +280,9 @@ function attach(owner, ua, fixture) {
     }
   }
   function clear() {
+    clearTimeout(leaveTimer);
+    leaveTimer = hoveredView = null;
+    latestItems = [];
     focusedToast = null;
     clearInterval(holdTimer);
     holdTimer = null;
